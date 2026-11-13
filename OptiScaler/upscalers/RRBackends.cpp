@@ -2,17 +2,28 @@
 #include "RRBackends.h"
 
 #include "Config.h"
+#include <misc/CustomProviders.h>
 #include <misc/IdentifyGpu.h>
 #include <mldn/MlDnSdk.h>
+#include <upscalers/IFeature.h>
+#include <upscalers/nvngx/Nvngx_RR.h>
+#include <imgui/ImGuiNotify.hpp>
 
+#include <atomic>
 #include <mutex>
-#include <unordered_set>
 
 static std::mutex handlesMutex;
-static std::unordered_set<unsigned int> rrHandles;
 
-static bool DlssAvailable(std::string* reason)
+// MLDN failed to start, OptiScaler's own Ray Reconstruction serves until ResetFailures
+static std::atomic<bool> mldnFailed = false;
+
+static bool DlssAvailable(API api, std::string* reason)
 {
+    // A custom DLSSD or a regular upscaler picked for Ray Reconstruction runs on any GPU (DirectX 12 and Vulkan)
+    if ((api == DX12 || api == Vulkan) &&
+        (Nvngx_RR::Regular().has_value() || !CustomProviders::List(CustomProviders::Kind::Dlssd).empty()))
+        return true;
+
     const char* why = nullptr;
 
     if (!IdentifyGpu::getPrimaryGpu().dlssCapable)
@@ -38,6 +49,14 @@ static bool MldnAvailable(API api, std::string* reason)
         return false;
     }
 
+    if (mldnFailed)
+    {
+        if (reason != nullptr)
+            *reason = "Couldn't start";
+
+        return false;
+    }
+
     // Before the game's device exists the DLL and its models decide, then the verdict for that device (DirectX 12)
     return MlDnSdk::Usable(api == DX12 ? State::Instance().currentD3D12Device : nullptr, reason);
 }
@@ -47,7 +66,7 @@ bool RRBackends::Available(RRBackend backend, API api, std::string* reason)
     switch (backend)
     {
     case RRBackend::DLSS:
-        return DlssAvailable(reason);
+        return DlssAvailable(api, reason);
 
     case RRBackend::MLDN:
         return MldnAvailable(api, reason);
@@ -72,6 +91,18 @@ RRBackend RRBackends::Resolve(API api, RRBackend exclude)
     }
 
     return RRBackend::Auto;
+}
+
+Upscaler RRBackends::Target(API api)
+{
+    if (Resolve(api) == RRBackend::MLDN)
+        return Upscaler::MLDN;
+
+    // DirectX 11 runs NVIDIA's DLSSD only, with none available it gets the provider's fallback
+    if (api != DX12 && api != Vulkan)
+        return Upscaler::DLSSD;
+
+    return Nvngx_RR::Backend(api);
 }
 
 Upscaler RRBackends::FeatureType(RRBackend backend)
@@ -122,34 +153,31 @@ const char* RRBackends::Name(RRBackend backend)
 void RRBackends::AddHandle(unsigned int handleId)
 {
     std::lock_guard lock(handlesMutex);
-    rrHandles.insert(handleId);
+    State::Instance().rrHandles.insert(handleId);
 }
 
 void RRBackends::RemoveHandle(unsigned int handleId)
 {
     std::lock_guard lock(handlesMutex);
-    rrHandles.erase(handleId);
+    State::Instance().rrHandles.erase(handleId);
 }
 
 bool RRBackends::IsHandle(unsigned int handleId)
 {
     std::lock_guard lock(handlesMutex);
-    return rrHandles.contains(handleId);
+    return State::Instance().rrHandles.contains(handleId);
 }
 
 Upscaler RRBackends::ChangeTarget(unsigned int handleId, Upscaler requested, Upscaler configured, API api)
 {
     if (IsHandle(handleId))
-    {
-        // With no backend available DLSSD gets the provider's fallback, as it always did
-        const auto target = FeatureType(Resolve(api));
-        return target == Upscaler::Reset ? Upscaler::DLSSD : target;
-    }
+        return Target(api);
 
     auto target = requested;
 
     const bool dlssOnNonCapable = !IdentifyGpu::getPrimaryGpu().dlssCapable &&
-                                  (target == Upscaler::DLSS || target == Upscaler::DLSS_on12);
+                                  (target == Upscaler::DLSS || target == Upscaler::DLSS_on12) &&
+                                  CustomProviders::Selected(api, target).empty();
 
     if (target == Upscaler::Reset || IsRayReconstruction(target) || dlssOnNonCapable)
         target = configured;
@@ -161,10 +189,24 @@ Upscaler RRBackends::ChangeTarget(unsigned int handleId, Upscaler requested, Ups
     return target;
 }
 
-Upscaler RRBackends::NextAfterFailure(Upscaler failed, API api)
+bool RRBackends::InitFailed(IFeature* feature, API api)
 {
-    if (!IsRayReconstruction(failed))
-        return Upscaler::Reset;
+    if (feature == nullptr || feature->GetUpscalerType() != Upscaler::MLDN)
+        return Nvngx_RR::InitFailed(feature);
 
-    return FeatureType(Resolve(api, FromFeatureType(failed)));
+    mldnFailed = true;
+
+    const auto next = UpscalerDisplayName(Target(api));
+    LOG_WARN("MLDN failed for Ray Reconstruction, {} takes it until retried", next);
+    ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "MLDN failed, Ray Reconstruction goes to %s",
+                                next.c_str() });
+    return true;
+}
+
+bool RRBackends::MldnFailed() { return mldnFailed; }
+
+void RRBackends::ResetFailures()
+{
+    mldnFailed = false;
+    Nvngx_RR::ResetFailures();
 }

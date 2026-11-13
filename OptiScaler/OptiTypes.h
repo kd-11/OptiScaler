@@ -116,6 +116,8 @@ enum class ApiUpscalerInput
     DLSS_DX11,
     DLSS_DX12,
     DLSS_VK,
+    DLSSD_DX12,
+    DLSSD_VK,
     XeSS_DX11,
     XeSS_DX12,
     XeSS_VK,
@@ -306,6 +308,13 @@ bool IsFsr(Upscaler upscaler);
 
 // Ray Reconstruction backends (DLSSD, MLDN), never offered as upscalers
 bool IsRayReconstruction(Upscaler upscaler);
+
+// Native DX12 and Vulkan upscalers that can take the game's ray reconstruction in place of DLSSD
+inline bool IsRRRegularUpscaler(Upscaler upscaler)
+{
+    return upscaler == Upscaler::XeSS || upscaler == Upscaler::FSR21 || upscaler == Upscaler::FSR22 ||
+           upscaler == Upscaler::FFX || upscaler == Upscaler::DLSS;
+}
 
 // Converts enum to the string codes for config
 std::string UpscalerToCode(Upscaler upscaler);

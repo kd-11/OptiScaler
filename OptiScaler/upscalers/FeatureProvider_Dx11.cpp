@@ -18,6 +18,7 @@
 #include "upscalers/xess/XeSSFeature_Dx11on12.h"
 #include "RRBackends.h"
 #include <misc/IdentifyGpu.h>
+#include <misc/CustomProviders.h>
 #include <imgui/ImGuiNotify.hpp>
 
 bool FeatureProvider_Dx11::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_Parameter* parameters,
@@ -29,6 +30,7 @@ bool FeatureProvider_Dx11::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
 
     // Ray Reconstruction keeps its backend in [RayReconstruction], the upscaler config stays as it is
     const bool rayReconstruction = IsRayReconstruction(upscaler);
+    const auto custom = CustomProviders::Selected(API::DX11, upscaler);
 
     switch (upscaler)
     {
@@ -57,7 +59,7 @@ bool FeatureProvider_Dx11::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
         break;
 
     case Upscaler::FFX_on12:
-        *feature = std::make_unique<FFXFeatureDx11on12>(handleId, parameters);
+        *feature = std::make_unique<FFXFeatureDx11on12>(handleId, parameters, custom);
         break;
 
     case Upscaler::DLSS:
@@ -74,9 +76,10 @@ bool FeatureProvider_Dx11::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
         }
 
     case Upscaler::DLSS_on12:
-        if (primaryGpu.dlssCapable && state.NVNGX_DLSS_Path.has_value())
+        // A custom DLSS doesn't need a DLSS capable GPU
+        if (!custom.empty() || (primaryGpu.dlssCapable && state.NVNGX_DLSS_Path.has_value()))
         {
-            *feature = std::make_unique<DLSSFeatureDx11On12>(handleId, parameters);
+            *feature = std::make_unique<DLSSFeatureDx11On12>(handleId, parameters, custom);
             break;
         }
         else
@@ -129,6 +132,7 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
 
+    // Ray Reconstruction keeps its own backend, the upscaler request is resolved per handle (RRBackends::ChangeTarget)
     const bool rayReconstruction = RRBackends::IsHandle(handleId);
 
     contextData->changeBackendCounter++;
@@ -157,7 +161,12 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
                                        contextData->changeTarget == Upscaler::DLSS ||
                                        contextData->changeTarget == Upscaler::DLSS_on12;
 
+            // A retry after a failed init still has the previous ones
+            if (!contextData->createParamsFromGame)
+                TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::D3D11_DestroyParameters());
+
             contextData->createParams = isPassthrough ? parameters : GetNGXParameters(API::DX11, false);
+            contextData->createParamsFromGame = isPassthrough;
             contextData->createParams->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, dc->GetFeatureFlags());
             contextData->createParams->Set(NVSDK_NGX_Parameter_Width, dc->RenderWidth());
             contextData->createParams->Set(NVSDK_NGX_Parameter_Height, dc->RenderHeight());
@@ -185,11 +194,10 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
             state.changeBackend[handleId] = false;
             contextData->changeTarget = Upscaler::Reset;
 
-            if (contextData->createParams != nullptr)
-            {
+            if (!contextData->createParamsFromGame)
                 TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::D3D11_DestroyParameters());
-                contextData->createParams = nullptr;
-            }
+
+            contextData->createParams = nullptr;
 
             contextData->changeBackendCounter = 0;
 
@@ -208,6 +216,22 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
         if (!GetFeature(contextData->changeTarget, handleId, contextData->createParams, &contextData->feature))
         {
             LOG_ERROR("Upscaler can't created");
+
+            // End the change, phase 3 would Init a null feature
+            contextData->feature.reset();
+
+            if (!rayReconstruction)
+                state.newBackend = Upscaler::Reset;
+
+            state.changeBackend[handleId] = false;
+            contextData->changeTarget = Upscaler::Reset;
+
+            if (!contextData->createParamsFromGame)
+                TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::D3D11_DestroyParameters());
+
+            contextData->createParams = nullptr;
+            contextData->changeBackendCounter = 0;
+
             return false;
         }
 
@@ -234,16 +258,8 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
         {
             LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(target));
 
-            const auto otherRR = rayReconstruction ? RRBackends::NextAfterFailure(target, API::DX11) : Upscaler::Reset;
-
-            if (otherRR != Upscaler::Reset)
-            {
-                contextData->changeTarget = otherRR;
-                state.changeBackend[handleId] = true;
-                ImGui::InsertNotification(
-                    { ImGuiToastType::Warning, 10000, "Falling back to %s", UpscalerDisplayName(otherRR).c_str() });
-            }
-            else if (target != Upscaler::DLSSD)
+            // DirectX 11 runs NVIDIA's DLSSD only, there is no other Ray Reconstruction backend to try
+            if (target != Upscaler::DLSSD)
             {
                 contextData->changeTarget = Upscaler::FSR22;
                 state.changeBackend[handleId] = true;
@@ -272,7 +288,8 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
 
         // if opti nvparam release it
         int optiParam = 0;
-        if (contextData->createParams->Get("OptiScaler", &optiParam) == NVSDK_NGX_Result_Success && optiParam == 1)
+        if (!contextData->createParamsFromGame &&
+            contextData->createParams->Get("OptiScaler", &optiParam) == NVSDK_NGX_Result_Success && optiParam == 1)
         {
             TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::D3D11_DestroyParameters());
             contextData->createParams = nullptr;

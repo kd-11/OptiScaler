@@ -81,11 +81,12 @@ bool MlDnFeatureDx12::CreateContext(ID3D12Device* device, const NVSDK_NGX_Parame
 
     if (FfxApiProxy::InitFfxDx12() && FfxApiProxy::IsSRReady(false))
     {
-        ffx.createContext = reinterpret_cast<void*>(&FfxApiProxy::D3D12_CreateContext);
-        ffx.destroyContext = reinterpret_cast<void*>(&FfxApiProxy::D3D12_DestroyContext);
-        ffx.configure = reinterpret_cast<void*>(&FfxApiProxy::D3D12_Configure);
-        ffx.query = reinterpret_cast<void*>(&FfxApiProxy::D3D12_Query);
-        ffx.dispatch = reinterpret_cast<void*>(&FfxApiProxy::D3D12_Dispatch);
+        ffx.createContext = reinterpret_cast<void*>(static_cast<PfnFfxCreateContext>(&FfxApiProxy::D3D12_CreateContext));
+        ffx.destroyContext =
+            reinterpret_cast<void*>(static_cast<PfnFfxDestroyContext>(&FfxApiProxy::D3D12_DestroyContext));
+        ffx.configure = reinterpret_cast<void*>(static_cast<PfnFfxConfigure>(&FfxApiProxy::D3D12_Configure));
+        ffx.query = reinterpret_cast<void*>(static_cast<PfnFfxQuery>(&FfxApiProxy::D3D12_Query));
+        ffx.dispatch = reinterpret_cast<void*>(static_cast<PfnFfxDispatch>(&FfxApiProxy::D3D12_Dispatch));
         chain = &ffx;
     }
     else

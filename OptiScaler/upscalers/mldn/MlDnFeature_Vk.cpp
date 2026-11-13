@@ -5,6 +5,7 @@
 #include <State.h>
 #include <misc/DeferredRelease.h>
 #include <proxies/FfxApi_Proxy.h>
+#include <fsr4/FSR4DriverProviderVk.h>
 #include <proxies/NVNGX_Proxy.h>
 #include <hooks/Vulkan_Hooks.h>
 #include "nvsdk_ngx_vk.h"
@@ -145,26 +146,35 @@ VkImageView MlDnFeatureVk::ResultView(VkImage image)
 
 bool MlDnFeatureVk::CreateContext(const NVSDK_NGX_Parameter* params)
 {
-    // FSR goes through OptiScaler's own FidelityFX Vulkan library, never the game's (hooked) one
+    // FSR goes through the same unhooked FidelityFX entry points as OptiScaler's own FSR, never the game's (hooked)
+    // DLL: the FFX SDK's upscalers and the driver's FSR 4, each context with the one its version belongs to
     MlDnFfxEntryPoints ffx {};
     ffx.sType = MLDN_STYPE_FFX_ENTRY_POINTS;
     ffx.size = sizeof(ffx);
     const void* chain = nullptr;
 
-    if (FfxApiProxy::InitFfxVk() && FfxApiProxy::VULKAN_CreateContext() != nullptr &&
-        FfxApiProxy::VULKAN_DestroyContext() != nullptr && FfxApiProxy::VULKAN_Query() != nullptr &&
-        FfxApiProxy::VULKAN_Dispatch() != nullptr)
+    FfxApiProxy::InitFfxVk();
+    const bool sdk = FfxApiProxy::IsSRReadyVk();
+    const bool driver =
+        FSR4DriverProviderVk::Init() &&
+        FSR4DriverProviderVk::IsSupported(Device, PhysicalDevice, GDPA != nullptr ? GDPA : vkGetDeviceProcAddr);
+
+    if (sdk || driver)
     {
-        ffx.createContext = reinterpret_cast<void*>(FfxApiProxy::VULKAN_CreateContext());
-        ffx.destroyContext = reinterpret_cast<void*>(FfxApiProxy::VULKAN_DestroyContext());
-        ffx.configure = reinterpret_cast<void*>(FfxApiProxy::VULKAN_Configure());
-        ffx.query = reinterpret_cast<void*>(FfxApiProxy::VULKAN_Query());
-        ffx.dispatch = reinterpret_cast<void*>(FfxApiProxy::VULKAN_Dispatch());
+        ffx.createContext = reinterpret_cast<void*>(static_cast<PfnFfxCreateContext>(&FfxApiProxy::VULKAN_CreateContext));
+        ffx.destroyContext =
+            reinterpret_cast<void*>(static_cast<PfnFfxDestroyContext>(&FfxApiProxy::VULKAN_DestroyContext));
+        ffx.configure = reinterpret_cast<void*>(static_cast<PfnFfxConfigure>(&FfxApiProxy::VULKAN_Configure));
+        ffx.query = reinterpret_cast<void*>(static_cast<PfnFfxQuery>(&FfxApiProxy::VULKAN_Query));
+        ffx.dispatch = reinterpret_cast<void*>(static_cast<PfnFfxDispatch>(&FfxApiProxy::VULKAN_Dispatch));
         chain = &ffx;
+
+        LOG_INFO("[MLDN] FidelityFX on Vulkan: FFX SDK {}, driver FSR {}", sdk ? "loaded" : "missing",
+                 driver ? FSR4DriverProviderVk::VersionName() : "unavailable");
     }
     else
     {
-        LOG_WARN("[MLDN] FidelityFX's Vulkan library isn't loaded, MLDN upscales without FSR");
+        LOG_WARN("[MLDN] FidelityFX isn't loaded on Vulkan, MLDN upscales without FSR");
     }
 
     MlDnVkDevice dev {};

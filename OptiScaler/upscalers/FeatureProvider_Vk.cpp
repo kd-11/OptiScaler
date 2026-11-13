@@ -18,16 +18,21 @@
 #include "upscalers/mldn/MlDnFeature_Vk.h"
 #include "RRBackends.h"
 #include <misc/IdentifyGpu.h>
+#include <misc/CustomProviders.h>
+#include <upscalers/nvngx/Nvngx_RR.h>
 
 bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_Parameter* parameters,
-                                    std::unique_ptr<IFeature_Vk>* feature)
+                                    std::unique_ptr<IFeature_Vk>* feature, bool rayReconstruction)
 {
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
 
+    const auto custom = CustomProviders::Selected(API::Vulkan, upscaler);
+    const auto requested = upscaler;
+
     // Ray Reconstruction keeps its backend in [RayReconstruction], the upscaler config stays as it is
-    const bool rayReconstruction = IsRayReconstruction(upscaler);
+    rayReconstruction = rayReconstruction || IsRayReconstruction(upscaler);
 
     switch (upscaler)
     {
@@ -48,17 +53,18 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
         break;
 
     case Upscaler::FFX:
-        *feature = std::make_unique<FFXFeatureVk>(handleId, parameters);
+        *feature = std::make_unique<FFXFeatureVk>(handleId, parameters, custom);
         break;
 
     case Upscaler::FFX_on12:
-        *feature = std::make_unique<FFXFeatureVkOn12>(handleId, parameters);
+        *feature = std::make_unique<FFXFeatureVkOn12>(handleId, parameters, custom);
         break;
 
     case Upscaler::DLSS:
-        if (primaryGpu.dlssCapable && state.NVNGX_DLSS_Path.has_value())
+        // A custom DLSS doesn't need a DLSS capable GPU
+        if (!custom.empty() || (primaryGpu.dlssCapable && state.NVNGX_DLSS_Path.has_value()))
         {
-            *feature = std::make_unique<DLSSFeatureVk>(handleId, parameters);
+            *feature = std::make_unique<DLSSFeatureVk>(handleId, parameters, custom);
             break;
         }
         else
@@ -82,7 +88,12 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
         }
 
     case Upscaler::DLSSD:
-        if (primaryGpu.dlssCapable && state.NVNGX_DLSSD_Path.has_value())
+        if (auto customRR = rayReconstruction ? Nvngx_RR::SelectedName(API::Vulkan) : std::string(); !customRR.empty())
+        {
+            *feature = std::make_unique<DLSSDFeatureVk>(handleId, parameters, customRR);
+            break;
+        }
+        else if (primaryGpu.dlssCapable && state.NVNGX_DLSSD_Path.has_value())
         {
             *feature = std::make_unique<DLSSDFeatureVk>(handleId, parameters);
             break;
@@ -116,8 +127,17 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
         loaded = true; // Assuming the fallback always loads successfully
     }
 
-    if (!rayReconstruction)
-        cfg.VulkanUpscaler = upscaler;
+    // Ray reconstruction's backends aren't upscalers, nor is a regular one picked for it. A DLSSD that couldn't be
+    // created turns on its FSR fallback, MLDN's failures are RRBackends'
+    if (rayReconstruction)
+    {
+        if (requested != Upscaler::MLDN && upscaler != Upscaler::DLSSD && !Nvngx_RR::Regular().has_value())
+            Nvngx_RR::Fallback();
+
+        return loaded;
+    }
+
+    cfg.VulkanUpscaler = upscaler;
 
     return loaded;
 }
@@ -130,6 +150,7 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
 
+    // Ray Reconstruction keeps its own backend, newBackend is left to the upscalers (RRBackends::ChangeTarget)
     const bool rayReconstruction = RRBackends::IsHandle(handleId);
 
     contextData->changeBackendCounter++;
@@ -154,7 +175,12 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
                                        contextData->changeTarget == Upscaler::DLSS ||
                                        contextData->changeTarget == Upscaler::DLSS_on12;
 
+            // A retry after a failed init still has the previous ones
+            if (!contextData->createParamsFromGame)
+                TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::VULKAN_DestroyParameters());
+
             contextData->createParams = isPassthrough ? parameters : GetNGXParameters(API::Vulkan, false);
+            contextData->createParamsFromGame = isPassthrough;
             contextData->createParams->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, dc->GetFeatureFlags());
             contextData->createParams->Set(NVSDK_NGX_Parameter_Width, dc->RenderWidth());
             contextData->createParams->Set(NVSDK_NGX_Parameter_Height, dc->RenderHeight());
@@ -186,11 +212,10 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
             state.changeBackend[handleId] = false;
             contextData->changeTarget = Upscaler::Reset;
 
-            if (contextData->createParams != nullptr)
-            {
+            if (!contextData->createParamsFromGame)
                 TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::VULKAN_DestroyParameters());
-                contextData->createParams = nullptr;
-            }
+
+            contextData->createParams = nullptr;
 
             contextData->changeBackendCounter = 0;
 
@@ -206,9 +231,26 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
 
         contextData->feature.reset();
 
-        if (!GetFeature(contextData->changeTarget, handleId, contextData->createParams, &contextData->feature))
+        if (!GetFeature(contextData->changeTarget, handleId, contextData->createParams, &contextData->feature,
+                        rayReconstruction))
         {
             LOG_ERROR("Upscaler can't created");
+
+            // End the change, phase 3 would Init a null feature
+            contextData->feature.reset();
+
+            if (!rayReconstruction)
+                state.newBackend = Upscaler::Reset;
+
+            state.changeBackend[handleId] = false;
+            contextData->changeTarget = Upscaler::Reset;
+
+            if (!contextData->createParamsFromGame)
+                TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::VULKAN_DestroyParameters());
+
+            contextData->createParams = nullptr;
+            contextData->changeBackendCounter = 0;
+
             return false;
         }
 
@@ -234,22 +276,17 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
         {
             LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(target));
 
-            const auto otherRR =
-                rayReconstruction ? RRBackends::NextAfterFailure(target, API::Vulkan) : Upscaler::Reset;
-
-            if (otherRR != Upscaler::Reset)
+            if (rayReconstruction)
             {
-                contextData->changeTarget = otherRR;
-                ImGui::InsertNotification(
-                    { ImGuiToastType::Warning, 10000, "Falling back to %s", UpscalerDisplayName(otherRR).c_str() });
+                // The next one is resolved again: MLDN hands over to OptiScaler's own Ray Reconstruction, the FSR
+                // fallback isn't retried
+                if (!RRBackends::InitFailed(contextData->feature.get(), API::Vulkan))
+                {
+                    state.changeBackend[handleId] = false;
+                    return false;
+                }
             }
-            else if (target == Upscaler::DLSSD)
-            {
-                // Retry DLSSD
-                contextData->changeTarget = Upscaler::DLSSD;
-            }
-            else if ((cfg.VulkanUpscaler == Upscaler::DLSS || cfg.VulkanUpscaler == Upscaler::DLSS_on12) &&
-                     !rayReconstruction)
+            else if (cfg.VulkanUpscaler == Upscaler::DLSS || cfg.VulkanUpscaler == Upscaler::DLSS_on12)
             {
                 contextData->changeTarget = Upscaler::XeSS;
                 ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to XeSS" });
@@ -278,7 +315,8 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
         // If this is an OptiScaler fake NVNGX param table, delete it
         int optiParam = 0;
 
-        if (contextData->createParams->Get("OptiScaler", &optiParam) == NVSDK_NGX_Result_Success && optiParam == 1)
+        if (!contextData->createParamsFromGame &&
+            contextData->createParams->Get("OptiScaler", &optiParam) == NVSDK_NGX_Result_Success && optiParam == 1)
         {
             TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::VULKAN_DestroyParameters());
             contextData->createParams = nullptr;
