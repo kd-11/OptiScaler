@@ -7,6 +7,8 @@
 #include "proxies/NVNGX_Proxy.h"
 
 #include <upscalers/FeatureProvider_Dx12.h>
+#include <upscalers/RRBackends.h>
+#include <mldn/MlDnCapture.h>
 #include "upscalers/dlss/DLSSFeature_Dx12.h"
 
 #include <framegen/nvngx/Nvngx_FG.h>
@@ -614,7 +616,8 @@ static Upscaler GetUpscalerBackend()
     if (primaryGpu.fsr4Support != FSR4Support::None)
         upscaler = Upscaler::FFX;
 
-    if (Config::Instance()->Dx12Upscaler.has_value())
+    // Ray Reconstruction backends are never upscalers, older configs could still have DLSSD here
+    if (Config::Instance()->Dx12Upscaler.has_value() && !IsRayReconstruction(Config::Instance()->Dx12Upscaler.value()))
         upscaler = Config::Instance()->Dx12Upscaler.value();
 
     return upscaler;
@@ -649,15 +652,20 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
 
     // Determine backend name
     Upscaler upscalerBackend;
-    if (InFeatureID == NVSDK_NGX_Feature_SuperSampling)
+    const bool rayReconstruction = InFeatureID == NVSDK_NGX_Feature_RayReconstruction;
+    if (!rayReconstruction)
     {
         upscalerBackend = GetUpscalerBackend();
         LOG_INFO("Creating {} upscaler feature", UpscalerDisplayName(upscalerBackend));
     }
     else
     {
-        upscalerBackend = Upscaler::DLSSD;
-        LOG_INFO("Creating DLSSD (Ray Reconstruction) feature");
+        // [RayReconstruction] Backend, with none available DLSSD gets GetFeature's fallback as before
+        upscalerBackend = RRBackends::FeatureType(RRBackends::Resolve(API::DX12));
+        if (upscalerBackend == Upscaler::Reset)
+            upscalerBackend = Upscaler::DLSSD;
+
+        LOG_INFO("Creating {} (Ray Reconstruction) feature", UpscalerDisplayName(upscalerBackend));
     }
 
     // Root signature restoration setup
@@ -674,6 +682,9 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
     // Create context entry
     Dx12Contexts[handleId] = {};
 
+    if (rayReconstruction)
+        RRBackends::AddHandle(handleId);
+
     // Retrieve feature implementation
     if (!FeatureProvider_Dx12::GetFeature(upscalerBackend, handleId, InParameters, &Dx12Contexts[handleId].feature))
     {
@@ -682,6 +693,7 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
         D3D12Hooks::SetRootSignatureTracking(true);
 
         Dx12Contexts.erase(handleId);
+        RRBackends::RemoveHandle(handleId);
         return NVSDK_NGX_Result_Fail;
     }
 
@@ -694,6 +706,7 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
 
         // Partial cleanup � handle is allocated but context is incomplete
         Dx12Contexts.erase(handleId);
+        RRBackends::RemoveHandle(handleId);
         return NVSDK_NGX_Result_Fail;
     }
 
@@ -716,8 +729,14 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
     }
     else
     {
-        LOG_ERROR("Feature '{}' initialization failed falling back to FSR 2.1.2", UpscalerDisplayName(upscalerBackend));
-        state.newBackend = Upscaler::FSR21;
+        // Ray Reconstruction tries its other backend first
+        const auto otherRR =
+            rayReconstruction ? RRBackends::NextAfterFailure(upscalerBackend, API::DX12) : Upscaler::Reset;
+        const auto fallback = otherRR != Upscaler::Reset ? otherRR : Upscaler::FSR21;
+
+        LOG_ERROR("Feature '{}' initialization failed falling back to {}", UpscalerDisplayName(upscalerBackend),
+                  UpscalerDisplayName(fallback));
+        Dx12Contexts[handleId].changeTarget = fallback;
         state.changeBackend[handleId] = true;
     }
 
@@ -879,6 +898,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* 
             // Erase from map (smart pointer reset is implicit on erase)
             Dx12Contexts.erase(it);
         }
+
+        RRBackends::RemoveHandle(handleId);
     }
     else
     {
@@ -918,6 +939,24 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_GetFeatureRequirements(
         OutSupported->MinHWArchitecture = 0;
 
         // Some old windows 10 os version
+        strcpy_s(OutSupported->MinOSVersion, "10.0.10240.16384");
+        return NVSDK_NGX_Result_Success;
+    }
+
+    // Ray Reconstruction served by MLDN is supported on any GPU it runs on, NVIDIA's own still asks NGX
+    if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_RayReconstruction &&
+        RRBackends::Resolve(API::DX12) == RRBackend::MLDN)
+    {
+        LOG_DEBUG("Reporting Ray Reconstruction as supported (MLDN)");
+
+        if (OutSupported == nullptr)
+        {
+            static auto tmp = NVSDK_NGX_FeatureRequirement();
+            OutSupported = &tmp;
+        }
+
+        OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
+        OutSupported->MinHWArchitecture = 0;
         strcpy_s(OutSupported->MinOSVersion, "10.0.10240.16384");
         return NVSDK_NGX_Result_Success;
     }
@@ -1035,13 +1074,24 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
         }
     }
 
-    // Fallback to FSR 2.1.2 if feature failed to initialize and user didn't explicitly request it
-    if (!feature->IsInited() && cfg.Dx12Upscaler.value_or_default() != Upscaler::FSR21)
-    {
-        LOG_WARN("Feature '{}' failed to initialize. Falling back to FSR 2.1.2", feature->Name());
-        ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to FSR 2.1.2" });
+    // Fallback to FSR 2.1.2 if feature failed to initialize and user didn't explicitly request it,
+    // Ray Reconstruction tries its other backend first
+    const bool rayReconstruction = RRBackends::IsHandle(handleId);
+    const bool fallbackRequested = rayReconstruction ? feature->GetUpscalerType() != Upscaler::FSR21
+                                                     : cfg.Dx12Upscaler.value_or_default() != Upscaler::FSR21;
 
-        state.newBackend = Upscaler::FSR21;
+    if (!feature->IsInited() && fallbackRequested)
+    {
+        const auto otherRR =
+            rayReconstruction ? RRBackends::NextAfterFailure(feature->GetUpscalerType(), API::DX12) : Upscaler::Reset;
+        const auto fallback = otherRR != Upscaler::Reset ? otherRR : Upscaler::FSR21;
+
+        LOG_WARN("Feature '{}' failed to initialize. Falling back to {}", feature->Name(),
+                 UpscalerDisplayName(fallback));
+        ImGui::InsertNotification(
+            { ImGuiToastType::Warning, 10000, "Falling back to %s", UpscalerDisplayName(fallback).c_str() });
+
+        ctxData.changeTarget = fallback;
         state.changeBackend[handleId] = true;
 
         D3D12Hooks::SetRootSignatureTracking(true);
@@ -1061,6 +1111,11 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
     {
         ScopedSkipHeapCapture skip {};
         evalSuccess = feature->Evaluate(InCmdList, InParameters);
+
+#ifdef MLDN_CAPTURE
+        // Capture builds: the frame's copies (inputs, output) are all recorded now
+        MlDnCapture::EndEvaluate();
+#endif
 
         // Resource tracking
         UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature);

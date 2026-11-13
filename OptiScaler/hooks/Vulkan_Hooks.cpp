@@ -47,6 +47,9 @@ static std::mutex _vkApiVersionMutex;
 static std::unordered_map<VkInstance, uint32_t> _instanceApiVersions;
 static std::unordered_map<VkPhysicalDevice, VkInstance> _physicalDeviceInstances;
 
+static std::mutex _deviceFeaturesMutex;
+static std::unordered_map<VkDevice, VulkanHooks::DeviceFeatures> _deviceFeatures;
+
 static std::mutex _surfaceWindowsMutex;
 static std::unordered_map<VkSurfaceKHR, HWND> _surfaceWindows;
 
@@ -436,22 +439,6 @@ static void UntrackInstance(VkInstance instance)
     }
 }
 
-VALIDATE_HOOK(hkvkEnumeratePhysicalDevices, PFN_vkEnumeratePhysicalDevices)
-static VkResult hkvkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
-                                             VkPhysicalDevice* pPhysicalDevices)
-{
-    const auto result = o_vkEnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices);
-
-    if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && pPhysicalDeviceCount != nullptr &&
-        pPhysicalDevices != nullptr)
-    {
-        for (uint32_t i = 0; i < *pPhysicalDeviceCount; ++i)
-            TrackPhysicalDevice(instance, pPhysicalDevices[i]);
-    }
-
-    return result;
-}
-
 static void TrackPhysicalDeviceGroups(VkInstance instance, uint32_t groupCount,
                                       const VkPhysicalDeviceGroupProperties* groups)
 {
@@ -463,32 +450,239 @@ static void TrackPhysicalDeviceGroups(VkInstance instance, uint32_t groupCount,
     }
 }
 
+static uint32_t TrackedInstanceApiVersion(VkInstance instance)
+{
+    std::scoped_lock lock(_vkApiVersionMutex);
+    const auto it = _instanceApiVersions.find(instance);
+    return it != _instanceApiVersions.end() ? it->second : 0;
+}
+
+constexpr uint32_t kNoGpuRank = UINT32_MAX;
+
+// The physical device's place in OptiScaler's GPU list, found by LUID; kNoGpuRank when it has no DXGI adapter
+static uint32_t GpuRank(VkInstance instance, VkPhysicalDevice physicalDevice, const std::vector<GpuInformation>& gpus)
+{
+    if (o_vkGetInstanceProcAddr == nullptr || physicalDevice == VK_NULL_HANDLE)
+        return kNoGpuRank;
+
+    // A 1.0 instance has it only through VK_KHR_get_physical_device_properties2 (null when not enabled)
+    const bool core = TrackedInstanceApiVersion(instance) >= VK_API_VERSION_1_1;
+    const auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(o_vkGetInstanceProcAddr(
+        instance, core ? "vkGetPhysicalDeviceProperties2" : "vkGetPhysicalDeviceProperties2KHR"));
+
+    if (getProperties2 == nullptr)
+        return kNoGpuRank;
+
+    VkPhysicalDeviceIDProperties idProps {};
+    idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+
+    VkPhysicalDeviceProperties2 props2 {};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &idProps;
+
+    {
+        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+        getProperties2(physicalDevice, &props2);
+    }
+
+    if (idProps.deviceLUIDValid != VK_TRUE)
+        return kNoGpuRank;
+
+    LUID luid;
+    memcpy(&luid, idProps.deviceLUID, sizeof(luid));
+
+    for (uint32_t i = 0; i < gpus.size(); ++i)
+    {
+        if (IsEqualLUID(luid, gpus[i].luid))
+            return i;
+    }
+
+    return kNoGpuRank;
+}
+
+// Vulkan lists the GPUs in OptiScaler's order, DXGI's, which follows the Windows graphics settings for the game: the
+// GPU a D3D game gets first is Vulkan's first too. With PreferFirstDedicatedGpu that GPU is the only one listed, as
+// with DXGI. Items without a matching adapter keep their order after the matched ones. DevicesOf(item) returns the
+// item's physical devices as { pointer, count }.
+template <typename T, typename DevicesOf>
+static void OrderByGpu(VkInstance instance, std::vector<T>& items, DevicesOf devicesOf)
+{
+    if (items.empty())
+        return;
+
+    const auto gpus = IdentifyGpu::getAllGpus();
+    if (gpus.empty())
+        return;
+
+    std::vector<std::pair<uint32_t, T>> ranked;
+    ranked.reserve(items.size());
+
+    for (const auto& item : items)
+    {
+        const auto [devices, count] = devicesOf(item);
+
+        uint32_t rank = kNoGpuRank;
+        for (uint32_t i = 0; i < count; ++i)
+            rank = (std::min) (rank, GpuRank(instance, devices[i], gpus));
+
+        ranked.emplace_back(rank, item);
+    }
+
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    // Only when the first GPU is there, a game must never be left without one
+    const bool firstOnly = Config::Instance()->PreferFirstDedicatedGpu.value_or_default() && ranked.front().first == 0;
+
+    std::string order;
+    items.clear();
+
+    for (const auto& [rank, item] : ranked)
+    {
+        if (firstOnly && rank != 0)
+            continue;
+
+        items.push_back(item);
+
+        if (!order.empty())
+            order += ", ";
+
+        order += rank < gpus.size() ? gpus[rank].name : std::string("(no DXGI adapter)");
+    }
+
+    LOG_DEBUG("Vulkan GPU order{}: {}", firstOnly ? " (first GPU only)" : "", order);
+}
+
+// Copies the ordered list out as the Vulkan enumeration functions do: VK_INCOMPLETE when the caller's array is short
+template <typename T, typename Copy>
+static VkResult ReturnEnumerated(const std::vector<T>& items, uint32_t* pCount, T* pItems, Copy copy)
+{
+    const auto total = static_cast<uint32_t>(items.size());
+
+    if (pItems == nullptr)
+    {
+        *pCount = total;
+        return VK_SUCCESS;
+    }
+
+    const uint32_t count = (std::min) (*pCount, total);
+    for (uint32_t i = 0; i < count; ++i)
+        copy(pItems[i], items[i]);
+
+    *pCount = count;
+    return count < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VALIDATE_HOOK(hkvkEnumeratePhysicalDevices, PFN_vkEnumeratePhysicalDevices)
+static VkResult hkvkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
+                                             VkPhysicalDevice* pPhysicalDevices)
+{
+    if (pPhysicalDeviceCount == nullptr)
+        return o_vkEnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices);
+
+    // The whole list, also for a count query or a short array, so the order and count are the same in every call
+    std::vector<VkPhysicalDevice> devices;
+    VkResult result;
+
+    do
+    {
+        uint32_t total = 0;
+        result = o_vkEnumeratePhysicalDevices(instance, &total, nullptr);
+
+        if (result != VK_SUCCESS)
+            return result;
+
+        devices.resize(total);
+        result = o_vkEnumeratePhysicalDevices(instance, &total, devices.data());
+        devices.resize(total);
+    } while (result == VK_INCOMPLETE); // a GPU appeared between the two calls
+
+    if (result != VK_SUCCESS)
+        return result;
+
+    for (const auto device : devices)
+        TrackPhysicalDevice(instance, device);
+
+    OrderByGpu(instance, devices, [](const VkPhysicalDevice& device)
+               { return std::pair<const VkPhysicalDevice*, uint32_t> { &device, 1u }; });
+
+    return ReturnEnumerated(devices, pPhysicalDeviceCount, pPhysicalDevices,
+                            [](VkPhysicalDevice& to, const VkPhysicalDevice& from) { to = from; });
+}
+
+template <typename PFN>
+static VkResult EnumerateGroupsInGpuOrder(PFN enumerate, VkInstance instance, uint32_t* pPhysicalDeviceGroupCount,
+                                          VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties)
+{
+    if (pPhysicalDeviceGroupCount == nullptr)
+        return enumerate(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
+
+    VkPhysicalDeviceGroupProperties empty {};
+    empty.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+
+    std::vector<VkPhysicalDeviceGroupProperties> groups;
+    VkResult result;
+
+    do
+    {
+        uint32_t total = 0;
+        result = enumerate(instance, &total, nullptr);
+
+        if (result != VK_SUCCESS)
+            return result;
+
+        groups.assign(total, empty);
+        result = enumerate(instance, &total, groups.data());
+        groups.resize(total);
+    } while (result == VK_INCOMPLETE);
+
+    if (result != VK_SUCCESS)
+        return result;
+
+    TrackPhysicalDeviceGroups(instance, static_cast<uint32_t>(groups.size()), groups.data());
+
+    OrderByGpu(instance, groups,
+               [](const VkPhysicalDeviceGroupProperties& group) {
+                   return std::pair<const VkPhysicalDevice*, uint32_t> { group.physicalDevices,
+                                                                         group.physicalDeviceCount };
+               });
+
+    // The caller's structures keep their sType and pNext
+    return ReturnEnumerated(groups, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties,
+                            [](VkPhysicalDeviceGroupProperties& to, const VkPhysicalDeviceGroupProperties& from)
+                            {
+                                to.physicalDeviceCount = from.physicalDeviceCount;
+                                memcpy(to.physicalDevices, from.physicalDevices, sizeof(to.physicalDevices));
+                                to.subsetAllocation = from.subsetAllocation;
+                            });
+}
+
 VALIDATE_HOOK(hkvkEnumeratePhysicalDeviceGroups, PFN_vkEnumeratePhysicalDeviceGroups)
 static VkResult hkvkEnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount,
                                                   VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties)
 {
-    const auto result =
-        o_vkEnumeratePhysicalDeviceGroups(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
-
-    if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && pPhysicalDeviceGroupCount != nullptr &&
-        pPhysicalDeviceGroupProperties != nullptr)
-        TrackPhysicalDeviceGroups(instance, *pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
-
-    return result;
+    return EnumerateGroupsInGpuOrder(o_vkEnumeratePhysicalDeviceGroups, instance, pPhysicalDeviceGroupCount,
+                                     pPhysicalDeviceGroupProperties);
 }
 
 VALIDATE_HOOK(hkvkEnumeratePhysicalDeviceGroupsKHR, PFN_vkEnumeratePhysicalDeviceGroupsKHR)
 static VkResult hkvkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount,
                                                      VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties)
 {
-    const auto result =
-        o_vkEnumeratePhysicalDeviceGroupsKHR(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
+    return EnumerateGroupsInGpuOrder(o_vkEnumeratePhysicalDeviceGroupsKHR, instance, pPhysicalDeviceGroupCount,
+                                     pPhysicalDeviceGroupProperties);
+}
 
-    if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && pPhysicalDeviceGroupCount != nullptr &&
-        pPhysicalDeviceGroupProperties != nullptr)
-        TrackPhysicalDeviceGroups(instance, *pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
+bool VulkanHooks::CreatedWith(VkDevice device, DeviceFeatures& out)
+{
+    std::scoped_lock lock(_deviceFeaturesMutex);
+    const auto it = _deviceFeatures.find(device);
 
-    return result;
+    if (it == _deviceFeatures.end())
+        return false;
+
+    out = it->second;
+    return true;
 }
 
 VALIDATE_HOOK(hkvkCreateInstance, PFN_vkCreateInstance)
@@ -658,6 +852,65 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
         timelineSemaphoresEnabled = TimelineSemaphoresEnabled(&localCreateInfo);
 
         result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+
+        // What it was created with, while the final create info is still alive
+        if (result == VK_SUCCESS)
+        {
+            VulkanHooks::DeviceFeatures f;
+
+            for (uint32_t i = 0; i < localCreateInfo.enabledExtensionCount; i++)
+            {
+                if (localCreateInfo.ppEnabledExtensionNames[i] != nullptr)
+                    f.extensions.emplace_back(localCreateInfo.ppEnabledExtensionNames[i]);
+            }
+
+            for (auto next = (const VkBaseInStructure*) localCreateInfo.pNext; next != nullptr; next = next->pNext)
+            {
+                switch (next->sType)
+                {
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+                {
+                    const auto* v = (const VkPhysicalDeviceVulkan12Features*) next;
+                    f.shaderFloat16 |= v->shaderFloat16 != VK_FALSE;
+                    f.vulkanMemoryModel |= v->vulkanMemoryModel != VK_FALSE;
+                    f.vulkanMemoryModelDeviceScope |= v->vulkanMemoryModelDeviceScope != VK_FALSE;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+                {
+                    const auto* v = (const VkPhysicalDeviceVulkan13Features*) next;
+                    f.subgroupSizeControl |= v->subgroupSizeControl != VK_FALSE;
+                    f.computeFullSubgroups |= v->computeFullSubgroups != VK_FALSE;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+                    f.shaderFloat16 |= ((const VkPhysicalDeviceShaderFloat16Int8Features*) next)->shaderFloat16 != VK_FALSE;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES:
+                {
+                    const auto* v = (const VkPhysicalDeviceVulkanMemoryModelFeatures*) next;
+                    f.vulkanMemoryModel |= v->vulkanMemoryModel != VK_FALSE;
+                    f.vulkanMemoryModelDeviceScope |= v->vulkanMemoryModelDeviceScope != VK_FALSE;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
+                {
+                    const auto* v = (const VkPhysicalDeviceSubgroupSizeControlFeatures*) next;
+                    f.subgroupSizeControl |= v->subgroupSizeControl != VK_FALSE;
+                    f.computeFullSubgroups |= v->computeFullSubgroups != VK_FALSE;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR:
+                    f.cooperativeMatrix |= ((const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*) next)->cooperativeMatrix != VK_FALSE;
+                    break;
+                default:
+                    break;
+                }
+            }
+
+            std::scoped_lock lock(_deviceFeaturesMutex);
+            _deviceFeatures[*pDevice] = std::move(f);
+        }
     }
 
     if (result == VK_SUCCESS)

@@ -7,6 +7,7 @@
 #include <ankerl/unordered_dense.h>
 #include <misc/IdentifyGpu.h>
 #include <framegen/nvngx/Nvngx_FG.h>
+#include <upscalers/RRBackends.h>
 
 /// @brief Calculates the resolution scaling ratio override based on the provided quality level and current
 /// configuration.
@@ -795,8 +796,15 @@ void InitNGXParameters(NVSDK_NGX_Parameter* InParams, API api)
             InParams->Set("SuperSamplingDenoising.MinDriverVersionMinor", 0);
         }
 
-        InParams->Set("SuperSamplingDenoising.Available", 0);
-        InParams->Set("SuperSamplingDenoising.FeatureInitResult", 0);
+        // Ray Reconstruction is offered when one of its backends (DLSS or MLDN) can serve it here
+        const int rrAvailable = RRBackends::AnyAvailable(api) ? 1 : 0;
+
+        if (rrAvailable)
+            LOG_DEBUG("Reporting Ray Reconstruction as available ({})",
+                      RRBackends::Name(RRBackends::Resolve(api)));
+
+        InParams->Set("SuperSamplingDenoising.Available", rrAvailable);
+        InParams->Set("SuperSamplingDenoising.FeatureInitResult", rrAvailable);
     }
 
     if ((api == API::DX12 || api == API::Vulkan) && (State::Instance().activeFgInput == FGInput::DLSSG ||

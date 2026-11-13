@@ -15,6 +15,8 @@
 #include "upscalers/ffx/FFXFeature_Vk.h"
 #include "upscalers/xess/XeSSFeature_Vk.h"
 #include "upscalers/ffx/FFXFeature_VkOn12.h"
+#include "upscalers/mldn/MlDnFeature_Vk.h"
+#include "RRBackends.h"
 #include <misc/IdentifyGpu.h>
 
 bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_Parameter* parameters,
@@ -23,6 +25,9 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+
+    // Ray Reconstruction keeps its backend in [RayReconstruction], the upscaler config stays as it is
+    const bool rayReconstruction = IsRayReconstruction(upscaler);
 
     switch (upscaler)
     {
@@ -89,6 +94,11 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
             break;
         }
 
+    case Upscaler::MLDN:
+        // Without nr_mldn.dll ModuleLoaded() is false and the fallback below takes over
+        *feature = std::make_unique<MlDnFeatureVk>(handleId, parameters);
+        break;
+
     default:
         *feature = std::make_unique<FSR2FeatureVk>(handleId, parameters);
         upscaler = Upscaler::FSR22;
@@ -106,11 +116,8 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
         loaded = true; // Assuming the fallback always loads successfully
     }
 
-    // DLSSD is stored in the config as DLSS
-    if (upscaler == Upscaler::DLSSD)
-        upscaler = Upscaler::DLSS;
-
-    cfg.VulkanUpscaler = upscaler;
+    if (!rayReconstruction)
+        cfg.VulkanUpscaler = upscaler;
 
     return loaded;
 }
@@ -123,10 +130,7 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
 
-    const bool dlssOnNonCapable = !IdentifyGpu::getPrimaryGpu().dlssCapable &&
-                                  (state.newBackend == Upscaler::DLSS || state.newBackend == Upscaler::DLSS_on12);
-    if (state.newBackend == Upscaler::Reset || dlssOnNonCapable)
-        state.newBackend = cfg.VulkanUpscaler.value_or_default();
+    const bool rayReconstruction = RRBackends::IsHandle(handleId);
 
     contextData->changeBackendCounter++;
 
@@ -135,14 +139,20 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
     // first release everything
     if (contextData->changeBackendCounter == 1)
     {
+        // Each handle keeps its kind, Ray Reconstruction handles only get Ray Reconstruction backends
+        if (contextData->changeTarget == Upscaler::Reset)
+            contextData->changeTarget = RRBackends::ChangeTarget(handleId, state.newBackend,
+                                                                 cfg.VulkanUpscaler.value_or_default(), API::Vulkan);
+
         if (contextData->feature != nullptr)
         {
-            LOG_INFO("changing backend to {0}", UpscalerDisplayName(state.newBackend));
+            LOG_INFO("changing backend to {0}", UpscalerDisplayName(contextData->changeTarget));
 
             auto* dc = contextData->feature.get();
-            // Use given params if using DLSS passthrough
-            const bool isPassthrough = state.newBackend == Upscaler::DLSSD || state.newBackend == Upscaler::DLSS ||
-                                       state.newBackend == Upscaler::DLSS_on12;
+            // Use given params if using DLSS passthrough, Ray Reconstruction backends read the game's table too
+            const bool isPassthrough = IsRayReconstruction(contextData->changeTarget) ||
+                                       contextData->changeTarget == Upscaler::DLSS ||
+                                       contextData->changeTarget == Upscaler::DLSS_on12;
 
             contextData->createParams = isPassthrough ? parameters : GetNGXParameters(API::Vulkan, false);
             contextData->createParams->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, dc->GetFeatureFlags());
@@ -170,8 +180,11 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
         {
             LOG_ERROR("can't find handle {0} in VkContexts!", handleId);
 
-            state.newBackend = Upscaler::Reset;
+            if (!rayReconstruction)
+                state.newBackend = Upscaler::Reset;
+
             state.changeBackend[handleId] = false;
+            contextData->changeTarget = Upscaler::Reset;
 
             if (contextData->createParams != nullptr)
             {
@@ -189,11 +202,11 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
 
     if (contextData->changeBackendCounter == 2)
     {
-        LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(state.newBackend));
+        LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(contextData->changeTarget));
 
         contextData->feature.reset();
 
-        if (!GetFeature(state.newBackend, handleId, contextData->createParams, &contextData->feature))
+        if (!GetFeature(contextData->changeTarget, handleId, contextData->createParams, &contextData->feature))
         {
             LOG_ERROR("Upscaler can't created");
             return false;
@@ -214,27 +227,37 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
 
         contextData->changeBackendCounter = 0;
 
+        const auto target = contextData->changeTarget;
+        contextData->changeTarget = Upscaler::Reset;
+
         if (!initResult || !contextData->feature->ModuleLoaded())
         {
-            LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(state.newBackend));
+            LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(target));
 
-            if (state.newBackend != Upscaler::DLSSD)
+            const auto otherRR =
+                rayReconstruction ? RRBackends::NextAfterFailure(target, API::Vulkan) : Upscaler::Reset;
+
+            if (otherRR != Upscaler::Reset)
             {
-                if (cfg.VulkanUpscaler == Upscaler::DLSS || cfg.VulkanUpscaler == Upscaler::DLSS_on12)
-                {
-                    state.newBackend = Upscaler::XeSS;
-                    ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to XeSS" });
-                }
-                else
-                {
-                    state.newBackend = Upscaler::FSR21;
-                    ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to FSR 2.1.2" });
-                }
+                contextData->changeTarget = otherRR;
+                ImGui::InsertNotification(
+                    { ImGuiToastType::Warning, 10000, "Falling back to %s", UpscalerDisplayName(otherRR).c_str() });
+            }
+            else if (target == Upscaler::DLSSD)
+            {
+                // Retry DLSSD
+                contextData->changeTarget = Upscaler::DLSSD;
+            }
+            else if ((cfg.VulkanUpscaler == Upscaler::DLSS || cfg.VulkanUpscaler == Upscaler::DLSS_on12) &&
+                     !rayReconstruction)
+            {
+                contextData->changeTarget = Upscaler::XeSS;
+                ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to XeSS" });
             }
             else
             {
-                // Retry DLSSD
-                state.newBackend = Upscaler::DLSSD;
+                contextData->changeTarget = Upscaler::FSR21;
+                ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to FSR 2.1.2" });
             }
 
             state.changeBackend[handleId] = true;
@@ -243,9 +266,12 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
         }
         else
         {
-            LOG_INFO("init successful for {0}, upscaler changed", UpscalerDisplayName(state.newBackend));
+            LOG_INFO("init successful for {0}, upscaler changed", UpscalerDisplayName(target));
 
-            state.newBackend = Upscaler::Reset;
+            // A Ray Reconstruction handle doesn't consume the upscaler request
+            if (!rayReconstruction)
+                state.newBackend = Upscaler::Reset;
+
             state.changeBackend[handleId] = false;
         }
 

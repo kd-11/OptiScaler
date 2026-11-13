@@ -230,6 +230,14 @@ class MenuCommon
     static void RenderDetectedCard(RenderMenuContext& ctx);
     static void RenderMenuScaleSettings(RenderMenuContext& ctx);
     static void RenderActiveUpscalerSettings(RenderMenuContext& ctx);
+    static void RenderRRStateMessage(RenderMenuContext& ctx);
+    static void RenderRRBackendSettings(RenderMenuContext& ctx);
+    static void RenderRRDlssSettings(RenderMenuContext& ctx);
+    static void RenderRRMldnSettings(RenderMenuContext& ctx);
+    static void RenderRRTunables(RenderMenuContext& ctx);
+#ifdef MLDN_CAPTURE
+    static void RenderRRDeveloperTools(RenderMenuContext& ctx);
+#endif
     static void RenderFrameGenerationSelection(RenderMenuContext& ctx);
     static void RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx);
     static void RenderFGModeSlider(RenderMenuContext& ctx, const char* label, int maxInterpolationCount,

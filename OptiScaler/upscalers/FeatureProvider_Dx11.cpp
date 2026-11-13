@@ -16,6 +16,7 @@
 #include "upscalers/ffx/FFXFeature_Dx11On12.h"
 #include "upscalers/xess/XeSSFeature_Dx11.h"
 #include "upscalers/xess/XeSSFeature_Dx11on12.h"
+#include "RRBackends.h"
 #include <misc/IdentifyGpu.h>
 #include <imgui/ImGuiNotify.hpp>
 
@@ -25,6 +26,9 @@ bool FeatureProvider_Dx11::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+
+    // Ray Reconstruction keeps its backend in [RayReconstruction], the upscaler config stays as it is
+    const bool rayReconstruction = IsRayReconstruction(upscaler);
 
     switch (upscaler)
     {
@@ -112,11 +116,8 @@ bool FeatureProvider_Dx11::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
         loaded = true; // Assuming the fallback always loads successfully
     }
 
-    // DLSSD is stored in the config as DLSS
-    if (upscaler == Upscaler::DLSSD)
-        upscaler = Upscaler::DLSS;
-
-    cfg.Dx11Upscaler = upscaler;
+    if (!rayReconstruction)
+        cfg.Dx11Upscaler = upscaler;
 
     return loaded;
 }
@@ -128,16 +129,18 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
     State& state = State::Instance();
     Config& cfg = *Config::Instance();
 
-    const bool dlssOnNonCapable = !IdentifyGpu::getPrimaryGpu().dlssCapable &&
-                                  (state.newBackend == Upscaler::DLSS || state.newBackend == Upscaler::DLSS_on12);
-    if (state.newBackend == Upscaler::Reset || dlssOnNonCapable)
-        state.newBackend = cfg.Dx11Upscaler.value_or_default();
+    const bool rayReconstruction = RRBackends::IsHandle(handleId);
 
     contextData->changeBackendCounter++;
 
     // first release everything
     if (contextData->changeBackendCounter == 1)
     {
+        // Each handle keeps its kind, Ray Reconstruction handles only get Ray Reconstruction backends
+        if (contextData->changeTarget == Upscaler::Reset)
+            contextData->changeTarget = RRBackends::ChangeTarget(handleId, state.newBackend,
+                                                                 cfg.Dx11Upscaler.value_or_default(), API::DX11);
+
         if (state.currentFG != nullptr && state.activeFgInput == FGInput::Upscaler)
         {
             state.fgChanged = true;
@@ -146,12 +149,13 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
 
         if (contextData->feature != nullptr)
         {
-            LOG_INFO("changing backend to {0}", UpscalerDisplayName(state.newBackend));
+            LOG_INFO("changing backend to {0}", UpscalerDisplayName(contextData->changeTarget));
 
             auto* dc = contextData->feature.get();
-            // Use given params if using DLSS passthrough
-            const bool isPassthrough = state.newBackend == Upscaler::DLSSD || state.newBackend == Upscaler::DLSS ||
-                                       state.newBackend == Upscaler::DLSS_on12;
+            // Use given params if using DLSS passthrough, Ray Reconstruction backends read the game's table too
+            const bool isPassthrough = IsRayReconstruction(contextData->changeTarget) ||
+                                       contextData->changeTarget == Upscaler::DLSS ||
+                                       contextData->changeTarget == Upscaler::DLSS_on12;
 
             contextData->createParams = isPassthrough ? parameters : GetNGXParameters(API::DX11, false);
             contextData->createParams->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, dc->GetFeatureFlags());
@@ -175,8 +179,11 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
         {
             LOG_ERROR("can't find handle {0} in Dx11Contexts!", handleId);
 
-            state.newBackend = Upscaler::Reset;
+            if (!rayReconstruction)
+                state.newBackend = Upscaler::Reset;
+
             state.changeBackend[handleId] = false;
+            contextData->changeTarget = Upscaler::Reset;
 
             if (contextData->createParams != nullptr)
             {
@@ -194,11 +201,11 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
 
     if (contextData->changeBackendCounter == 2)
     {
-        LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(state.newBackend));
+        LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(contextData->changeTarget));
 
         contextData->feature.reset();
 
-        if (!GetFeature(state.newBackend, handleId, contextData->createParams, &contextData->feature))
+        if (!GetFeature(contextData->changeTarget, handleId, contextData->createParams, &contextData->feature))
         {
             LOG_ERROR("Upscaler can't created");
             return false;
@@ -220,19 +227,33 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
 
         contextData->changeBackendCounter = 0;
 
+        const auto target = contextData->changeTarget;
+        contextData->changeTarget = Upscaler::Reset;
+
         if (!initResult || !contextData->feature->ModuleLoaded())
         {
-            LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(state.newBackend));
+            LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(target));
 
-            if (state.newBackend != Upscaler::DLSSD)
+            const auto otherRR = rayReconstruction ? RRBackends::NextAfterFailure(target, API::DX11) : Upscaler::Reset;
+
+            if (otherRR != Upscaler::Reset)
             {
-                state.newBackend = Upscaler::FSR22;
+                contextData->changeTarget = otherRR;
+                state.changeBackend[handleId] = true;
+                ImGui::InsertNotification(
+                    { ImGuiToastType::Warning, 10000, "Falling back to %s", UpscalerDisplayName(otherRR).c_str() });
+            }
+            else if (target != Upscaler::DLSSD)
+            {
+                contextData->changeTarget = Upscaler::FSR22;
                 state.changeBackend[handleId] = true;
                 ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to FSR 2.2" });
             }
             else
             {
-                state.newBackend = Upscaler::Reset;
+                if (!rayReconstruction)
+                    state.newBackend = Upscaler::Reset;
+
                 state.changeBackend[handleId] = false;
             }
 
@@ -240,9 +261,12 @@ bool FeatureProvider_Dx11::ChangeFeature(Upscaler upscaler, ID3D11Device* device
         }
         else
         {
-            LOG_INFO("init successful for {0}, upscaler changed", UpscalerDisplayName(state.newBackend));
+            LOG_INFO("init successful for {0}, upscaler changed", UpscalerDisplayName(target));
 
-            state.newBackend = Upscaler::Reset;
+            // A Ray Reconstruction handle doesn't consume the upscaler request
+            if (!rayReconstruction)
+                state.newBackend = Upscaler::Reset;
+
             state.changeBackend[handleId] = false;
         }
 

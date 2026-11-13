@@ -63,6 +63,12 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
         useRcas = true;
     }
 
+    if (const auto host = HostSharpness(); host.has_value())
+    {
+        _sharpness = std::clamp(host.value(), 0.0f, 1.0f);
+        useRcas = _sharpness > 0.0f;
+    }
+
     if (!RCAS->IsInit())
         useRcas = false;
 

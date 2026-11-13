@@ -39,6 +39,10 @@ class IFeature_Vk : public virtual IFeature
     virtual bool InitInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) = 0;
     virtual bool EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) = 0;
 
+    // A feature that routes its own sharpening: the RCAS strength this frame (0 = no RCAS), in place of the
+    // Sharpness settings. nullopt = the Sharpness settings apply as for any upscaler
+    virtual std::optional<float> HostSharpness() { return std::nullopt; }
+
   public:
     virtual bool Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice, VkCommandBuffer InCmdBuffer,
                       PFN_vkGetInstanceProcAddr InGIPA, PFN_vkGetDeviceProcAddr InGDPA,

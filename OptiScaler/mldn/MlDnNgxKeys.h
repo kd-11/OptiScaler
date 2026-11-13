@@ -1,0 +1,136 @@
+#pragma once
+// NGX parameter names the capture reads that this tree's NGX headers don't define (most are DLSSD's,
+// nvsdk_ngx_defs_dlssd.h of the DLSS SDK). Guarded, so a later SDK header with the same names wins.
+
+#ifndef NVSDK_NGX_Parameter_DLSSD_Alpha
+#define NVSDK_NGX_Parameter_DLSSD_Alpha "DLSSD.Alpha"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorAfterDepthOfField
+#define NVSDK_NGX_Parameter_DLSSD_ColorAfterDepthOfField "DLSSD.ColorAfterDepthOfField"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorAfterFog
+#define NVSDK_NGX_Parameter_DLSSD_ColorAfterFog "DLSSD.ColorAfterFog"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorAfterParticles
+#define NVSDK_NGX_Parameter_DLSSD_ColorAfterParticles "DLSSD.ColorAfterParticles"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorAfterScreenSpaceRefraction
+#define NVSDK_NGX_Parameter_DLSSD_ColorAfterScreenSpaceRefraction "DLSSD.ColorAfterScreenSpaceRefraction"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorAfterScreenSpaceSubsurfaceScattering
+#define NVSDK_NGX_Parameter_DLSSD_ColorAfterScreenSpaceSubsurfaceScattering "DLSSD.ColorAfterScreenSpaceSubsurfaceScattering"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorAfterTransparency
+#define NVSDK_NGX_Parameter_DLSSD_ColorAfterTransparency "DLSSD.ColorAfterTransparency"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorBeforeDepthOfField
+#define NVSDK_NGX_Parameter_DLSSD_ColorBeforeDepthOfField "DLSSD.ColorBeforeDepthOfField"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorBeforeFog
+#define NVSDK_NGX_Parameter_DLSSD_ColorBeforeFog "DLSSD.ColorBeforeFog"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorBeforeParticles
+#define NVSDK_NGX_Parameter_DLSSD_ColorBeforeParticles "DLSSD.ColorBeforeParticles"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorBeforeScreenSpaceRefraction
+#define NVSDK_NGX_Parameter_DLSSD_ColorBeforeScreenSpaceRefraction "DLSSD.ColorBeforeScreenSpaceRefraction"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorBeforeScreenSpaceSubsurfaceScattering
+#define NVSDK_NGX_Parameter_DLSSD_ColorBeforeScreenSpaceSubsurfaceScattering "DLSSD.ColorBeforeScreenSpaceSubsurfaceScattering"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency
+#define NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency "DLSSD.ColorBeforeTransparency"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide
+#define NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide "DLSSD.DepthOfFieldGuide"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_DiffuseHitDistance
+#define NVSDK_NGX_Parameter_DLSSD_DiffuseHitDistance "DLSSD.DiffuseHitDistance"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirection
+#define NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirection "DLSSD.DiffuseRayDirection"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirectionHitDistance
+#define NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirectionHitDistance "DLSSD.DiffuseRayDirectionHitDistance"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ReflectedAlbedo
+#define NVSDK_NGX_Parameter_DLSSD_ReflectedAlbedo "DLSSD.ReflectedAlbedo"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ScreenSpaceRefractionGuide
+#define NVSDK_NGX_Parameter_DLSSD_ScreenSpaceRefractionGuide "DLSSD.ScreenSpaceRefractionGuide"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide
+#define NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide "DLSSD.ScreenSpaceSubsurfaceScatteringGuide"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance
+#define NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance "DLSSD.SpecularHitDistance"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_SpecularRayDirection
+#define NVSDK_NGX_Parameter_DLSSD_SpecularRayDirection "DLSSD.SpecularRayDirection"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_SpecularRayDirectionHitDistance
+#define NVSDK_NGX_Parameter_DLSSD_SpecularRayDirectionHitDistance "DLSSD.SpecularRayDirectionHitDistance"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Denoise_Mode
+#define NVSDK_NGX_Parameter_DLSS_Denoise_Mode "DLSS.Denoise.Mode"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_DiffuseAlbedo_Subrect_Base_X
+#define NVSDK_NGX_Parameter_DLSS_Input_DiffuseAlbedo_Subrect_Base_X "DLSS.Input.DiffuseAlbedo.Subrect.Base.X"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_DiffuseAlbedo_Subrect_Base_Y
+#define NVSDK_NGX_Parameter_DLSS_Input_DiffuseAlbedo_Subrect_Base_Y "DLSS.Input.DiffuseAlbedo.Subrect.Base.Y"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_X
+#define NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_X "DLSS.Input.Normals.Subrect.Base.X"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_Y
+#define NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_Y "DLSS.Input.Normals.Subrect.Base.Y"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_X
+#define NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_X "DLSS.Input.Roughness.Subrect.Base.X"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_Y
+#define NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_Y "DLSS.Input.Roughness.Subrect.Base.Y"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_SpecularAlbedo_Subrect_Base_X
+#define NVSDK_NGX_Parameter_DLSS_Input_SpecularAlbedo_Subrect_Base_X "DLSS.Input.SpecularAlbedo.Subrect.Base.X"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Input_SpecularAlbedo_Subrect_Base_Y
+#define NVSDK_NGX_Parameter_DLSS_Input_SpecularAlbedo_Subrect_Base_Y "DLSS.Input.SpecularAlbedo.Subrect.Base.Y"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_Roughness_Mode
+#define NVSDK_NGX_Parameter_DLSS_Roughness_Mode "DLSS.Roughness.Mode"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX
+#define NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX "ViewToClipMatrix"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX
+#define NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX "WorldToViewMatrix"
+#endif
+#ifndef NVSDK_NGX_Parameter_DiffuseAlbedo
+#define NVSDK_NGX_Parameter_DiffuseAlbedo "DLSS.Input.DiffuseAlbedo"
+#endif
+#ifndef NVSDK_NGX_Parameter_GBuffer_Emissive
+#define NVSDK_NGX_Parameter_GBuffer_Emissive "GBuffer.Emissive"
+#endif
+#ifndef NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced
+#define NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced "RayReconstruction.Hint.Render.Preset.Balanced"
+#endif
+#ifndef NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA
+#define NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA "RayReconstruction.Hint.Render.Preset.DLAA"
+#endif
+#ifndef NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance
+#define NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance "RayReconstruction.Hint.Render.Preset.Performance"
+#endif
+#ifndef NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality
+#define NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality "RayReconstruction.Hint.Render.Preset.Quality"
+#endif
+#ifndef NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance
+#define NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance "RayReconstruction.Hint.Render.Preset.UltraPerformance"
+#endif
+#ifndef NVSDK_NGX_Parameter_SpecularAlbedo
+#define NVSDK_NGX_Parameter_SpecularAlbedo "DLSS.Input.SpecularAlbedo"
+#endif
+#ifndef NVSDK_NGX_Parameter_Use_HW_Depth
+#define NVSDK_NGX_Parameter_Use_HW_Depth "DLSS.Use.HW.Depth"
+#endif

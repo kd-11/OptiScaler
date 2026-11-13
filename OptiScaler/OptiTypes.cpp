@@ -81,10 +81,15 @@ std::string UpscalerDisplayName(Upscaler upscaler, API api)
 
     case Upscaler::DLSSD:
         return "DLSSD";
+
+    case Upscaler::MLDN:
+        return "MLDN";
     }
 
     return "????";
 }
+
+bool IsRayReconstruction(Upscaler upscaler) { return upscaler == Upscaler::DLSSD || upscaler == Upscaler::MLDN; }
 
 bool IsFsr(Upscaler upscaler)
 {
@@ -120,6 +125,9 @@ std::string UpscalerShortName(Upscaler upscaler)
 
     case Upscaler::DLSSD:
         return "DLSSD";
+
+    case Upscaler::MLDN:
+        return "MLDN";
     }
 
     return "????";
@@ -152,6 +160,8 @@ std::string UpscalerToCode(Upscaler upscaler)
         return "dlss_12";
     case Upscaler::DLSSD:
         return "dlssd";
+    case Upscaler::MLDN: // Ray Reconstruction only, never read back as an upscaler
+        return "mldn";
     case Upscaler::FSR31: // DX11 only
         return "fsr31";
     default: // Upscaler::Reset and unknown

@@ -10,6 +10,7 @@
 #include "proxies/NVNGX_Proxy.h"
 
 #include "upscalers/FeatureProvider_Vk.h"
+#include "upscalers/RRBackends.h"
 
 #include <vulkan/vulkan.h>
 #include <ankerl/unordered_dense.h>
@@ -704,6 +705,24 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
         return NVSDK_NGX_Result_Success;
     }
 
+    // Ray Reconstruction served by MLDN is supported on any GPU it runs on, NVIDIA's own still asks NGX
+    if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_RayReconstruction &&
+        RRBackends::Resolve(API::Vulkan) == RRBackend::MLDN)
+    {
+        LOG_DEBUG("Reporting Ray Reconstruction as supported (MLDN)");
+
+        if (OutSupported == nullptr)
+        {
+            static auto tmp = NVSDK_NGX_FeatureRequirement();
+            OutSupported = &tmp;
+        }
+
+        OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
+        OutSupported->MinHWArchitecture = 0;
+        strcpy_s(OutSupported->MinOSVersion, "10.0.10240.16384");
+        return NVSDK_NGX_Result_Success;
+    }
+
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::NVNGXModule() == nullptr)
         NVNGXProxy::InitNVNGX();
 
@@ -851,7 +870,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature1(VkDevice InDevice
         if (IdentifyGpu::getPrimaryGpu().dlssCapable && NVNGXProxy::IsVulkanInited())
             upscalerChoice = Upscaler::DLSS;
 
-        if (Config::Instance()->VulkanUpscaler.has_value())
+        // Ray Reconstruction backends are never upscalers, older configs could still have DLSSD here
+        if (Config::Instance()->VulkanUpscaler.has_value() &&
+            !IsRayReconstruction(Config::Instance()->VulkanUpscaler.value()))
             upscalerChoice = Config::Instance()->VulkanUpscaler.value();
 
         LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(upscalerChoice));
@@ -866,13 +887,20 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature1(VkDevice InDevice
     }
     else if (InFeatureID == NVSDK_NGX_Feature_RayReconstruction)
     {
-        LOG_INFO("creating new DLSSD feature");
+        // [RayReconstruction] Backend, with none available DLSSD gets GetFeature's fallback as before
+        auto rrChoice = RRBackends::FeatureType(RRBackends::Resolve(API::Vulkan));
+        if (rrChoice == Upscaler::Reset)
+            rrChoice = Upscaler::DLSSD;
+
+        LOG_INFO("creating new {} (Ray Reconstruction) feature", UpscalerDisplayName(rrChoice));
 
         VkContexts[handleId] = {};
+        RRBackends::AddHandle(handleId);
 
-        if (!FeatureProvider_Vk::GetFeature(Upscaler::DLSSD, handleId, InParameters, &VkContexts[handleId].feature))
+        if (!FeatureProvider_Vk::GetFeature(rrChoice, handleId, InParameters, &VkContexts[handleId].feature))
         {
-            LOG_ERROR("DLSSD can't created");
+            LOG_ERROR("{} can't created", UpscalerDisplayName(rrChoice));
+            RRBackends::RemoveHandle(handleId);
             return NVSDK_NGX_Result_Fail;
         }
     }
@@ -974,6 +1002,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle*
         auto it = std::find_if(VkContexts.begin(), VkContexts.end(),
                                [&handleId](const auto& p) { return p.first == handleId; });
         VkContexts.erase(it);
+        RRBackends::RemoveHandle(handleId);
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1097,10 +1126,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     else
         ImGui::InsertNotification({ ImGuiToastType::Error, 10000, "Upscaler failed to run!" });
 
-    if ((!upscaleResult || !deviceContext->IsInited()) &&
-        Config::Instance()->VulkanUpscaler.value_or_default() != Upscaler::FSR22)
+    // A Ray Reconstruction handle falls back the same way, but by its own type, the upscaler config isn't its own
+    const bool fallbackRequested = RRBackends::IsHandle(handleId)
+                                       ? deviceContext->GetUpscalerType() != Upscaler::FSR22
+                                       : Config::Instance()->VulkanUpscaler.value_or_default() != Upscaler::FSR22;
+
+    if ((!upscaleResult || !deviceContext->IsInited()) && fallbackRequested)
     {
-        state.newBackend = Upscaler::FSR22;
+        contextData->changeTarget = Upscaler::FSR22;
         state.changeBackend[handleId] = true;
         return NVSDK_NGX_Result_Success;
     }

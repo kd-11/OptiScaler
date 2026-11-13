@@ -45,6 +45,20 @@ class VulkanHooks
     // vkQueuePresentKHR's also times the presented frames for the menu. nullptr when it isn't hooked.
     static PFN_vkVoidFunction OriginalSwapchainFunction(const char* pName);
 
+    // What a device was created with (after OptiScaler's own additions): its extensions and the features other
+    // libraries ask about. False for a device OptiScaler didn't see created
+    struct DeviceFeatures
+    {
+        std::vector<std::string> extensions;
+        bool shaderFloat16 = false;
+        bool vulkanMemoryModel = false;
+        bool vulkanMemoryModelDeviceScope = false;
+        bool subgroupSizeControl = false;
+        bool computeFullSubgroups = false;
+        bool cooperativeMatrix = false;
+    };
+    static bool CreatedWith(VkDevice device, DeviceFeatures& out);
+
     static void Hook(HMODULE vulkan1);
     static void Unhook();
 };

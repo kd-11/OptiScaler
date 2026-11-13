@@ -10,6 +10,7 @@
 #include <shaders/bias/Bias_Dx12.h>
 #include <shaders/magnifier/Magnifier_Dx12.h>
 #include <gpu_time/GpuTime_Dx12.h>
+#include <mldn/MlDnCapture.h>
 
 class IFeature_Dx12 : public virtual IFeature
 {
@@ -42,6 +43,15 @@ class IFeature_Dx12 : public virtual IFeature
 
     virtual bool InitInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters) = 0;
     virtual bool EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters) = 0;
+
+    // A feature that routes its own sharpening: the RCAS strength this frame (0 = no RCAS), in place of the
+    // Sharpness settings. nullopt = the Sharpness settings apply as for any upscaler
+    virtual std::optional<float> HostSharpness() { return std::nullopt; }
+
+#ifdef MLDN_CAPTURE
+    // Capture builds: what produced this frame's output, beyond OptiScaler's own passes
+    virtual void CaptureOutputInfo(MlDnCapture::OutputInfo& info) {}
+#endif
 
   public:
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);

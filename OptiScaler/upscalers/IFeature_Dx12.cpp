@@ -7,6 +7,27 @@
 #include "State.h"
 #include <misc/DeferredRelease.h>
 
+#ifdef MLDN_CAPTURE
+// Features can nest (one evaluating another inside its own evaluation): only the outermost one is captured
+static thread_local int evaluationDepth = 0;
+
+// What consumes a Ray Reconstruction feature's inputs, for the capture; nullptr = not captured
+static const char* CaptureBackend(Upscaler upscaler)
+{
+    switch (upscaler)
+    {
+    case Upscaler::DLSSD:
+        return "nvidia-rr";
+
+    case Upscaler::MLDN:
+        return "ml";
+
+    default:
+        return nullptr;
+    }
+}
+#endif
+
 void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                                     D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const
 {
@@ -82,6 +103,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                      Config::Instance()->MotionSharpness.value_or_default() > 0.0f))
     {
         useRcas = true;
+    }
+
+    if (const auto host = HostSharpness(); host.has_value())
+    {
+        _sharpness = std::clamp(host.value(), 0.0f, 1.0f);
+        useRcas = _sharpness > 0.0f;
     }
 
     if (!RCAS->IsInit())
@@ -245,6 +272,29 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     // Upscaler will write to the first active shader, or just output
     InParameters->Set(NVSDK_NGX_Parameter_Output, currentTarget);
 
+#ifdef MLDN_CAPTURE
+    // Capture builds: the game's inputs as they arrive, in the states NGX requires. The frame's job closes at the end
+    // of NVSDK_NGX_D3D12_EvaluateFeature (MlDnCapture::EndEvaluate)
+    struct DepthScope
+    {
+        DepthScope() { ++evaluationDepth; }
+        ~DepthScope() { --evaluationDepth; }
+    } depthScope;
+
+    const char* captureBackend = evaluationDepth == 1 ? CaptureBackend(GetUpscalerType()) : nullptr;
+    const float rcasStrength = useRcas ? _actualSharpness.value_or(_sharpness) : 0.0f; // RCAS's setup zeroes _sharpness
+
+    if (captureBackend != nullptr)
+    {
+        unsigned int renderWidth = RenderWidth(), renderHeight = RenderHeight(), reset = 0;
+        GetRenderResolution(InParameters, &renderWidth, &renderHeight);
+        InParameters->Get(NVSDK_NGX_Parameter_Reset, &reset);
+        MlDnCapture::OnEvaluate(Device, InCommandList, *InParameters,
+                                MlDnCapture::EvalInfo { renderWidth, renderHeight, DisplayWidth(), DisplayHeight(),
+                                                        (uint64_t) _frameCount, reset != 0, captureBackend });
+    }
+#endif
+
     UpscalerTime->Start(InCommandList);
 
     auto evalResult = EvaluateInternal(InCommandList, InParameters);
@@ -265,6 +315,25 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
             }
         }
     }
+
+#ifdef MLDN_CAPTURE
+    // Capture builds: the finished output (the backend and OptiScaler's passes, before the menu is drawn), in the
+    // game's state: UAV as NGX requires, unless a barrier is configured
+    if (captureBackend != nullptr && paramOutput != nullptr && MlDnCapture::Recording(InCommandList))
+    {
+        MlDnCapture::OutputInfo info;
+        info.rcas = rcasStrength > 0.0f;
+        info.rcasSharpness = rcasStrength;
+        info.outputScaling = useOutputScaling;
+        CaptureOutputInfo(info);
+
+        const auto& barrier = Config::Instance()->OutputResourceBarrier;
+        MlDnCapture::OnOutput(Device, InCommandList, paramOutput,
+                              barrier.has_value() ? (D3D12_RESOURCE_STATES) barrier.value()
+                                                  : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              info);
+    }
+#endif
 
     // imgui
     if (!Config::Instance()->OverlayMenu.value_or_default() && _frameCount > 30)

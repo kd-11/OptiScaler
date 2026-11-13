@@ -4,6 +4,9 @@
 #include <Config.h>
 #include <SysUtils.h>
 
+#include <Util.h>
+#include <misc/IdentifyGpu.h>
+
 #include <proxies/KernelBase_Proxy.h>
 #include <hooks/VulkanwDx12_Hooks.h>
 
@@ -29,6 +32,34 @@ static PFN_vkGetPhysicalDeviceMemoryProperties2 o_vkGetPhysicalDeviceMemoryPrope
 static PFN_vkGetPhysicalDeviceMemoryProperties2KHR o_vkGetPhysicalDeviceMemoryProperties2KHR = nullptr;
 static PFN_vkEnumerateDeviceExtensionProperties o_vkEnumerateDeviceExtensionProperties = nullptr;
 static PFN_vkEnumerateInstanceExtensionProperties o_vkEnumerateInstanceExtensionProperties = nullptr;
+
+// With Vulkan spoofing off and Streamline spoofing on, a non-NVIDIA GPU is spoofed for Streamline's own Vulkan checks
+// only: it looks for the adapter it found through DXGI (spoofed) among the Vulkan devices before it loads its features,
+// while the game keeps seeing the real GPU and keeps its own rendering paths for it.
+static bool StreamlineOnlySpoofing(uint32_t vendorId, void* returnAddress)
+{
+    if (Config::Instance()->VulkanSpoofing.value_or_default() ||
+        !Config::Instance()->StreamlineSpoofing.value_or_default() || vendorId == VendorId::Nvidia)
+        return false;
+
+    const auto caller = Util::WhoIsTheCaller(returnAddress);
+    if (caller.size() < 3 || _strnicmp(caller.c_str(), "sl.", 3) != 0)
+        return false;
+
+    if (IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Nvidia)
+        return false;
+
+    LOG_DEBUG("Spoofing for {}", caller);
+    return true;
+}
+
+static bool ShouldSpoofDevice(uint32_t vendorId, void* returnAddress)
+{
+    if (Config::Instance()->VulkanSpoofing.value_or_default())
+        return !SkipVulkanSpoofing();
+
+    return StreamlineOnlySpoofing(vendorId, returnAddress);
+}
 
 static uint32_t vkEnumerateInstanceExtensionPropertiesCount = 0;
 static uint32_t vkEnumerateDeviceExtensionPropertiesCount = 0;
@@ -245,8 +276,8 @@ inline static void hkvkGetPhysicalDeviceProperties(VkPhysicalDevice physical_dev
                                  Config::Instance()->TargetDeviceId.value() == properties->deviceID;
 
     // Spoof
-    if (Config::Instance()->VulkanSpoofing.value_or_default() && !SkipVulkanSpoofing() && targetVendorIdMatches &&
-        targetDeviceIdMatches)
+    if (targetVendorIdMatches && targetDeviceIdMatches &&
+        ShouldSpoofDevice(properties->vendorID, _ReturnAddress()))
     {
         auto deviceName = wstring_to_string(Config::Instance()->SpoofedGPUName.value_or_default());
         std::strcpy(properties->deviceName, deviceName.c_str());
@@ -274,8 +305,8 @@ inline static void hkvkGetPhysicalDeviceProperties2(VkPhysicalDevice phys_dev, V
                                  Config::Instance()->TargetDeviceId.value() == properties2->properties.deviceID;
 
     // Spoof
-    if (Config::Instance()->VulkanSpoofing.value_or_default() && !SkipVulkanSpoofing() && targetVendorIdMatches &&
-        targetDeviceIdMatches)
+    if (targetVendorIdMatches && targetDeviceIdMatches &&
+        ShouldSpoofDevice(properties2->properties.vendorID, _ReturnAddress()))
     {
         auto deviceName = wstring_to_string(Config::Instance()->SpoofedGPUName.value_or_default());
         std::strcpy(properties2->properties.deviceName, deviceName.c_str());
@@ -322,8 +353,8 @@ inline static void hkvkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice phys_dev
                                  Config::Instance()->TargetDeviceId.value() == properties2->properties.deviceID;
 
     // Spoof
-    if (Config::Instance()->VulkanSpoofing.value_or_default() && !SkipVulkanSpoofing() && targetVendorIdMatches &&
-        targetDeviceIdMatches)
+    if (targetVendorIdMatches && targetDeviceIdMatches &&
+        ShouldSpoofDevice(properties2->properties.vendorID, _ReturnAddress()))
     {
         auto deviceName = wstring_to_string(Config::Instance()->SpoofedGPUName.value_or_default());
         std::strcpy(properties2->properties.deviceName, deviceName.c_str());
@@ -678,6 +709,10 @@ struct VulkanDeviceFeatureState::Impl
                 EnableExistingFeature(modifiedFeatures, features, vulkan12Features,
                                       &VkPhysicalDeviceVulkan12Features::vulkanMemoryModel,
                                       supported.vulkanMemoryModel);
+                // With the memory model on, shaders' device-scope atomics need its device scope too
+                EnableExistingFeature(modifiedFeatures, features, vulkan12Features,
+                                      &VkPhysicalDeviceVulkan12Features::vulkanMemoryModelDeviceScope,
+                                      supported.vulkanMemoryModelDeviceScope);
                 if (!HasExtension(pCreateInfo, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))
                     EnableExistingFeature(modifiedFeatures, features, vulkan12Features,
                                           &VkPhysicalDeviceVulkan12Features::bufferDeviceAddress,
@@ -720,6 +755,9 @@ struct VulkanDeviceFeatureState::Impl
             EnableSupportedFeature(pCreateInfo, modifiedFeatures, vulkanMemoryModel,
                                    &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModel,
                                    supported.vulkanMemoryModel);
+            EnableSupportedFeature(pCreateInfo, modifiedFeatures, vulkanMemoryModel,
+                                   &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModelDeviceScope,
+                                   supported.vulkanMemoryModelDeviceScope);
             return;
         }
 
@@ -748,7 +786,8 @@ struct VulkanDeviceFeatureState::Impl
 
         if (HasExtension(pCreateInfo, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME))
             EnableFeatureStruct(pCreateInfo, getFeatures2, physicalDevice, modifiedFeatures, vulkanMemoryModel,
-                                &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModel);
+                                &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModel,
+                                &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModelDeviceScope);
     }
 
     void EnableVulkan13Features(VkPhysicalDevice physicalDevice)
@@ -1564,7 +1603,9 @@ void VulkanSpoofing::HookForVulkanSpoofing(HMODULE vulkanModule)
 {
     Vulkan_wDx12::Hook(vulkanModule);
 
-    if (Config::Instance()->VulkanSpoofing.value_or_default() && o_vkGetPhysicalDeviceProperties == nullptr)
+    if ((Config::Instance()->VulkanSpoofing.value_or_default() ||
+         Config::Instance()->StreamlineSpoofing.value_or_default()) &&
+        o_vkGetPhysicalDeviceProperties == nullptr)
     {
         FARPROC address = nullptr;
 

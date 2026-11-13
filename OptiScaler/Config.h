@@ -321,6 +321,34 @@ class Config
     CustomOptional<uint32_t> DLSSDRenderPresetPerformance { 0 };
     CustomOptional<uint32_t> DLSSDRenderPresetUltraPerformance { 0 };
 
+    // Ray Reconstruction
+    CustomOptional<RRBackend> RRBackend { RRBackend::Auto };
+    // The Denoising tab's Tunables box, and in capture builds its Developer tools box
+    CustomOptional<bool> RRShowAdvanced { false };
+#ifdef MLDN_CAPTURE
+    CustomOptional<bool> RRDeveloperTools { false }; // capture builds: tuning / debug keys, model blobs, capture
+    CustomOptional<int> RRSwitchKey { UnboundKey };  // with developer tools on: a plain key that flips DLSS <-> MLDN
+#endif
+
+    // MLDN (the Denoising tab's MLDN box), applied to a running MLDN feature from its next frame
+    CustomOptional<std::string> MLDNModel { "auto" }; // auto = the newest stable model, else a version (7.0.0)
+    CustomOptional<RRUpscaler> MLDNUpscaler { RRUpscaler::Auto };
+    CustomOptional<uint32_t> MLDNDlssPreset { 11 }; // the DLSS upscaler's render preset, 11 = K
+    CustomOptional<float> MLDNSharpness { 0.5f };   // FSR's own sharpening, OptiScaler's RCAS after DLSS / the display stage
+    // The tunables a player changed are in [MLDN.Settings] (mldn/MlDnSettings)
+#ifdef MLDN_CAPTURE
+    // Capture builds only (mldn/MlDnCapture.h): model blobs registered at load while developer tools are on (paths
+    // separated by |), and snapshots and bursts of the Ray Reconstruction inputs
+    CustomOptional<std::string, NoDefault> MLDNExternalModels;
+    CustomOptional<std::string, NoDefault> MLDNCaptureDir; // auto = <OptiScaler's folder>\mldn_captures
+    CustomOptional<int> MLDNStatsEveryN { 0 };              // [MLDN_STATS] log lines every N evaluations, 0 = off
+    CustomOptional<int> MLDNBurstFrames { 16 };
+    CustomOptional<float> MLDNBurstDelay { 3.0f };          // the Burst button's delay, to close the menu and move
+    CustomOptional<int> MLDNBurstKey { UnboundKey };        // a plain key that starts a burst at once
+    CustomOptional<bool> MLDNAutoBurst { false };           // a burst every AutoBurstSeconds, from the first frame
+    CustomOptional<int> MLDNAutoBurstSeconds { 10 };
+#endif
+
     // Nukems
     CustomOptional<bool> NvngxFGMakeDepthCopy { false };
 

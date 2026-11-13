@@ -6,6 +6,7 @@
 
 #include "nvapi/fakenvapi.h"
 #include <misc/IdentifyGpu.h>
+#include <mldn/MlDnSettings.h>
 
 #include <SimpleIni.h>
 
@@ -384,6 +385,60 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (auto setting = readInt("DLSSD", "RenderPresetUltraPerformance");
                 setting.has_value() && setting >= 0 && (setting < presetCount || setting == NV_PRESET_LATEST))
                 DLSSDRenderPresetUltraPerformance.set_from_config(setting);
+        }
+
+        // Ray Reconstruction
+        {
+            RRBackend.set_from_config(
+                readString("RayReconstruction", "Backend", true).transform(CodeToEnum<enum RRBackend>));
+            RRShowAdvanced.set_from_config(readBool("RayReconstruction", "ShowAdvanced"));
+#ifdef MLDN_CAPTURE
+            RRDeveloperTools.set_from_config(readBool("RayReconstruction", "DeveloperTools"));
+            RRSwitchKey.set_from_config(readInt("RayReconstruction", "SwitchKey"));
+#endif
+        }
+
+        // MLDN
+        {
+            MLDNModel.set_from_config(readString("MLDN", "Model", true));
+            MLDNUpscaler.set_from_config(readString("MLDN", "Upscaler", true).transform(CodeToEnum<RRUpscaler>));
+
+            constexpr int presetCount = 17;
+            if (auto setting = readInt("MLDN", "DlssPreset");
+                setting.has_value() && setting >= 0 && (setting < presetCount || setting == NV_PRESET_LATEST))
+                MLDNDlssPreset.set_from_config(setting);
+
+            if (auto setting = readFloat("MLDN", "Sharpness"); setting.has_value())
+                MLDNSharpness.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
+
+#ifdef MLDN_CAPTURE
+            MLDNExternalModels.set_from_config(readString("MLDN", "ExternalModels"));
+            MLDNCaptureDir.set_from_config(readString("MLDN", "CaptureDir"));
+            MLDNStatsEveryN.set_from_config(readInt("MLDN", "StatsEveryN"));
+            MLDNBurstFrames.set_from_config(readInt("MLDN", "BurstFrames"));
+            MLDNBurstDelay.set_from_config(readFloat("MLDN", "BurstDelay"));
+            MLDNBurstKey.set_from_config(readInt("MLDN", "BurstKey"));
+            MLDNAutoBurst.set_from_config(readBool("MLDN", "AutoBurst"));
+            MLDNAutoBurstSeconds.set_from_config(readInt("MLDN", "AutoBurstSeconds"));
+#endif
+
+            std::map<std::string, double> tunables;
+            CSimpleIniA::TNamesDepend keys;
+            ini.GetAllKeys("MLDN.Settings", keys);
+
+            for (const auto& key : keys)
+            {
+                const char* value = ini.GetValue("MLDN.Settings", key.pItem);
+                char* end = nullptr;
+                const double number = value != nullptr ? std::strtod(value, &end) : 0.0;
+
+                if (value != nullptr && end != value)
+                    tunables[key.pItem] = number;
+                else
+                    LOG_WARN("[MLDN.Settings] {}: not a number, skipped", key.pItem);
+            }
+
+            MlDnSettings::Replace(std::move(tunables));
         }
 
         // NvngxFG
@@ -1604,6 +1659,61 @@ bool Config::SaveIni()
                      GetIntValue(Instance()->DLSSDRenderPresetPerformance.value_for_config()).c_str());
         ini.SetValue("DLSSD", "RenderPresetUltraPerformance",
                      GetIntValue(Instance()->DLSSDRenderPresetUltraPerformance.value_for_config()).c_str());
+    }
+
+    // Ray Reconstruction
+    {
+        std::string RRBackendString =
+            Instance()->RRBackend.value_for_config().transform(EnumToCode<enum RRBackend>).value_or("auto");
+        ini.SetValue("RayReconstruction", "Backend", RRBackendString.c_str());
+        ini.SetValue("RayReconstruction", "ShowAdvanced",
+                     GetBoolValue(Instance()->RRShowAdvanced.value_for_config()).c_str());
+#ifdef MLDN_CAPTURE
+        // Capture builds only; a release build leaves it as it found it
+        ini.SetValue("RayReconstruction", "DeveloperTools",
+                     GetBoolValue(Instance()->RRDeveloperTools.value_for_config()).c_str());
+        ini.SetValue("RayReconstruction", "SwitchKey",
+                     GetIntValue(Instance()->RRSwitchKey.value_for_config(), true).c_str());
+#endif
+    }
+
+    // MLDN
+    {
+        ini.SetValue("MLDN", "Model", Instance()->MLDNModel.value_for_config().value_or("auto").c_str());
+
+        std::string upscaler =
+            Instance()->MLDNUpscaler.value_for_config().transform(EnumToCode<RRUpscaler>).value_or("auto");
+        ini.SetValue("MLDN", "Upscaler", upscaler.c_str());
+
+        ini.SetValue("MLDN", "DlssPreset", GetIntValue(Instance()->MLDNDlssPreset.value_for_config()).c_str());
+        ini.SetValue("MLDN", "Sharpness", GetFloatValue(Instance()->MLDNSharpness.value_for_config()).c_str());
+
+#ifdef MLDN_CAPTURE
+        // Capture builds only; a release build leaves these keys as it found them
+        ini.SetValue("MLDN", "ExternalModels", Instance()->MLDNExternalModels.value_for_config_or("auto").c_str());
+        ini.SetValue("MLDN", "CaptureDir", Instance()->MLDNCaptureDir.value_for_config_or("auto").c_str());
+        ini.SetValue("MLDN", "StatsEveryN", GetIntValue(Instance()->MLDNStatsEveryN.value_for_config()).c_str());
+        ini.SetValue("MLDN", "BurstFrames", GetIntValue(Instance()->MLDNBurstFrames.value_for_config()).c_str());
+        ini.SetValue("MLDN", "BurstDelay", GetFloatValue(Instance()->MLDNBurstDelay.value_for_config()).c_str());
+        ini.SetValue("MLDN", "BurstKey", GetIntValue(Instance()->MLDNBurstKey.value_for_config(), true).c_str());
+        ini.SetValue("MLDN", "AutoBurst", GetBoolValue(Instance()->MLDNAutoBurst.value_for_config()).c_str());
+        ini.SetValue("MLDN", "AutoBurstSeconds",
+                     GetIntValue(Instance()->MLDNAutoBurstSeconds.value_for_config()).c_str());
+#endif
+
+        // Only the changed tunables, a value back at its default has no entry (the section and its comment stay)
+        const auto tunables = MlDnSettings::All();
+        CSimpleIniA::TNamesDepend keys;
+        ini.GetAllKeys("MLDN.Settings", keys);
+
+        for (const auto& key : keys)
+        {
+            if (!tunables.contains(key.pItem))
+                ini.Delete("MLDN.Settings", key.pItem);
+        }
+
+        for (const auto& [key, value] : tunables)
+            ini.SetValue("MLDN.Settings", key.c_str(), std::format("{}", value).c_str());
     }
 
     // NvngxFG

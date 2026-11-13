@@ -67,7 +67,48 @@ enum class Upscaler
     DLSS_on12, // DX12 dlss using interops
 
     DLSSD, // "dlssd", used for the DLSS-D/Ray Reconstruction upscaler+denoiser backend
+
+    MLDN, // "mldn", the MLDN Ray Reconstruction backend (nr_mldn.dll)
     Reset
+};
+
+// Who serves the game's Ray Reconstruction (DLSSD) requests. Kept apart from the upscaler choice
+enum class RRBackend
+{
+    Auto, // DLSS if available, else MLDN
+    DLSS, // NVIDIA's own nvngx_dlssd
+    MLDN,
+};
+
+template <> struct EnumConfig<RRBackend>
+{
+    static constexpr auto default_value = RRBackend::Auto;
+
+    static constexpr std::pair<RRBackend, std::string_view> mapping[] = {
+        { RRBackend::Auto, "auto" },
+        { RRBackend::DLSS, "dlss" },
+        { RRBackend::MLDN, "mldn" },
+    };
+};
+
+// What upscales MLDN's denoised image ([MLDN] Upscaler)
+enum class RRUpscaler
+{
+    Auto,    // DLSS on NVIDIA, else the newest FSR
+    FSR4,    // FSR 4 where the GPU runs it, else the newest FSR the loader offers
+    FSR3,    // FSR 3.1
+    DLSS,    // NVIDIA's DLSS super resolution on the denoised render-resolution image
+    Display, // the model's own display stage, no FSR or DLSS
+};
+
+template <> struct EnumConfig<RRUpscaler>
+{
+    static constexpr auto default_value = RRUpscaler::Auto;
+
+    static constexpr std::pair<RRUpscaler, std::string_view> mapping[] = {
+        { RRUpscaler::Auto, "auto" }, { RRUpscaler::FSR4, "fsr4" },       { RRUpscaler::FSR3, "fsr3" },
+        { RRUpscaler::DLSS, "dlss" }, { RRUpscaler::Display, "display" },
+    };
 };
 
 enum class ApiUpscalerInput
@@ -262,6 +303,9 @@ std::string ApiUpscalerInputName(ApiUpscalerInput upscaler);
 std::string UpscalerDisplayName(Upscaler upscaler, API api = API::NotSelected);
 std::string UpscalerShortName(Upscaler upscaler);
 bool IsFsr(Upscaler upscaler);
+
+// Ray Reconstruction backends (DLSSD, MLDN), never offered as upscalers
+bool IsRayReconstruction(Upscaler upscaler);
 
 // Converts enum to the string codes for config
 std::string UpscalerToCode(Upscaler upscaler);

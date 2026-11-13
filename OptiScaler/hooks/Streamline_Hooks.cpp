@@ -7,6 +7,7 @@
 
 #include <nvapi/fakenvapi.h>
 #include <misc/IdentifyGpu.h>
+#include <upscalers/RRBackends.h>
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <proxies/KernelBase_Proxy.h>
@@ -312,31 +313,53 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
     return o_slInit(localPref, sdkVersion);
 }
 
+// DLSS-RR served by MLDN: the game's RR requests reach OptiScaler's NGX, whatever the GPU.
+// NVIDIA's own RR keeps Streamline's answers
+static bool MldnServesRR(sl::RenderAPI renderApi)
+{
+    if (renderApi == sl::RenderAPI::eD3D12)
+        return RRBackends::Resolve(API::DX12) == RRBackend::MLDN;
+
+    if (renderApi == sl::RenderAPI::eVulkan)
+        return RRBackends::Resolve(API::Vulkan) == RRBackend::MLDN;
+
+    return false;
+}
+
 sl::Result StreamlineHooks::hkslIsFeatureSupported(sl::Feature feature, const sl::AdapterInfo& adapterInfo)
 {
-    if (feature == sl::kFeatureDLSS_G)
+    if (feature == sl::kFeatureDLSS_G || (feature == sl::kFeatureDLSS_RR && MldnServesRR(renderApi)))
+    {
+        LOG_DEBUG("Feature {}: supported (OptiScaler)", (uint32_t) feature);
         return sl::Result::eOk;
+    }
 
-    return o_slIsFeatureSupported(feature, adapterInfo);
+    const auto result = o_slIsFeatureSupported(feature, adapterInfo);
+    LOG_DEBUG("Feature {}: {}", (uint32_t) feature, (int) result);
+    return result;
 }
 
 sl::Result StreamlineHooks::hkslIsFeatureLoaded(sl::Feature feature, bool& loaded)
 {
-    if (feature == sl::kFeatureDLSS_G)
+    if (feature == sl::kFeatureDLSS_G || (feature == sl::kFeatureDLSS_RR && MldnServesRR(renderApi)))
     {
         loaded = true;
         return sl::Result::eOk;
     }
 
-    return o_slIsFeatureLoaded(feature, loaded);
+    const auto result = o_slIsFeatureLoaded(feature, loaded);
+    LOG_DEBUG("Feature {}: {}, loaded {}", (uint32_t) feature, (int) result, loaded);
+    return result;
 }
 
 sl::Result StreamlineHooks::hkslGetFeatureRequirements(sl::Feature feature, sl::FeatureRequirements& requirements)
 {
-    if (feature == sl::kFeatureDLSS_G)
+    if (feature == sl::kFeatureDLSS_G || (feature == sl::kFeatureDLSS_RR && MldnServesRR(renderApi)))
         return sl::Result::eOk;
 
-    return o_slGetFeatureRequirements(feature, requirements);
+    const auto result = o_slGetFeatureRequirements(feature, requirements);
+    LOG_DEBUG("Feature {}: {}, flags {:X}", (uint32_t) feature, (int) result, (uint32_t) requirements.flags);
+    return result;
 }
 
 sl::Result StreamlineHooks::hkslGetFeatureVersion(sl::Feature feature, sl::FeatureVersion& version)

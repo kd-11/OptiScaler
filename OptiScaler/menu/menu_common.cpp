@@ -11,6 +11,14 @@
 #include <proxies/XeFG_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
 #include <upscalers/ffx/FFXFeature.h>
+#include <upscalers/RRBackends.h>
+#include <mldn/MlDnSdk.h>
+#include <upscalers/mldn/MlDnFeature_Dx12.h>
+#include <mldn/MlDnSettings.h>
+#include <mldn/MlDnCapture.h>
+#ifdef MLDN_CAPTURE
+#include <developer/nr_mldn_developer.h> // capture builds: model blobs' status (the developer build of nr_mldn.dll)
+#endif
 #include <fsr4/FSR4Models.h>
 #include <fsr4/FSR4Presets.h>
 #include <fsr4/FSR4DriverProviderVk.h>
@@ -54,9 +62,22 @@ enum class UiTargetMode
     HLG
 };
 
+// Every handle is recreated, Ray Reconstruction handles get their own backend back (RRBackends::ChangeTarget)
 #define MARK_ALL_BACKENDS_CHANGED()                                                                                    \
     for (auto& singleChangeBackend : State::Instance().changeBackend)                                                  \
         singleChangeBackend.second = true;
+
+// Only the upscaler handles, for an upscaler switch
+#define MARK_UPSCALER_BACKENDS_CHANGED()                                                                               \
+    for (auto& singleChangeBackend : State::Instance().changeBackend)                                                  \
+        if (!RRBackends::IsHandle(singleChangeBackend.first))                                                          \
+            singleChangeBackend.second = true;
+
+// Only the Ray Reconstruction handles, for a Ray Reconstruction backend switch or its settings
+#define MARK_RR_BACKENDS_CHANGED()                                                                                     \
+    for (auto& singleChangeBackend : State::Instance().changeBackend)                                                  \
+        if (RRBackends::IsHandle(singleChangeBackend.first))                                                           \
+            singleChangeBackend.second = true;
 
 static float fontSize = 14.0f; // just changing this doesn't make other elements scale ideally
 static ImVec2 overlaySize(0.0f, 0.0f);
@@ -70,6 +91,9 @@ static bool fgHotkeyLeftDefault = false; // FG hotkey temporarily overrode Defau
 static int fgHotkeySavedOverride = -1;   // Override DLSSG Ratio with value before Off, -1 = Default
 static bool inputFps = false;
 static bool inputFpsCycle = false;
+#ifdef MLDN_CAPTURE
+static bool inputRRSwitch = false; // capture builds: the Developer tools box's switch key
+#endif
 static uint64_t lastInputTick = 0;
 constexpr uint64_t debounceThreshold = 1000;
 
@@ -187,6 +211,7 @@ static std::string updateNoticeTag;
 static std::string updateNoticeUrl;
 static float lastMenuScale = 0.0f;
 static CustomOptional<uint32_t> comboPreset { 0 };
+static CustomOptional<uint32_t> dlssdComboPreset { 0 };
 static int lastKey = 0;
 static bool capturingKey = false;
 static int selectedMenuTab = 0;
@@ -596,6 +621,12 @@ static std::string NameWithVersion(IFeature* feature)
     return StrFmt("%s %u.%u.%u", feature->ShortName().c_str(), version.major, version.minor, version.patch);
 }
 
+// The game created this feature for Ray Reconstruction, whichever backend serves it (a fallback upscaler included)
+static bool IsRRFeature(IFeature* feature)
+{
+    return feature != nullptr && feature->Handle() != nullptr && RRBackends::IsHandle(feature->Handle()->Id);
+}
+
 // CARDS -----------------------------
 static void DrawCardTitle(const char* label)
 {
@@ -788,6 +819,11 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
         CheckShortcut(config->FGShortcutKey.value_or_default(), inputFG, "Menu key pressed, will be switching FG mode");
         CheckShortcut(config->FpsCycleShortcutKey.value_or_default(), inputFpsCycle,
                       "Menu key pressed, will be switching FPS mode");
+#ifdef MLDN_CAPTURE
+        if (config->RRDeveloperTools.value_or_default())
+            CheckShortcut(config->RRSwitchKey.value_or_default(), inputRRSwitch,
+                          "Switch key pressed, will be switching the Ray Reconstruction backend");
+#endif
     }
     else if (capturingKey)
     {
@@ -849,10 +885,8 @@ inline void MenuCommon::ReInitUpscaler()
     if (!State::Instance().currentFeature)
         return;
 
-    if (State::Instance().currentFeature->GetUpscalerType() == Upscaler::DLSSD)
-        State::Instance().newBackend = Upscaler::DLSSD;
-    else
-        State::Instance().newBackend = currentBackend;
+    // Ray Reconstruction handles come back with their own backend
+    State::Instance().newBackend = currentBackend;
 
     MARK_ALL_BACKENDS_CHANGED();
 }
@@ -2171,6 +2205,49 @@ void MenuCommon::UpdateMenuInputMode(RenderMenuContext& ctx)
     }
 }
 
+#ifdef MLDN_CAPTURE
+static API RRApi(const State& state);
+
+// Capture builds with developer tools on: the switch key flips Ray Reconstruction between DLSS and MLDN as the Backend
+// choice does, for A / B by eye with the menu closed
+static void SwitchRRBackend(State& state, Config* config)
+{
+    // One switch at a time, a press while a Ray Reconstruction handle is still changing is dropped
+    for (const auto& [handle, changing] : state.changeBackend)
+    {
+        if (changing && RRBackends::IsHandle(handle))
+        {
+            LOG_DEBUG("Switch key: a Ray Reconstruction backend change is still running");
+            return;
+        }
+    }
+
+    const API api = RRApi(state);
+
+    // From what runs, else from what the game's next Ray Reconstruction feature would get
+    IFeature* feature = state.currentFeature;
+    RRBackend current = RRBackends::Resolve(api);
+
+    if (IsRRFeature(feature) && feature->IsInited())
+        current = RRBackends::FromFeatureType(feature->GetUpscalerType());
+
+    const RRBackend target = current == RRBackend::DLSS ? RRBackend::MLDN : RRBackend::DLSS;
+
+    if (std::string reason; !RRBackends::Available(target, api, &reason))
+    {
+        ImGui::InsertNotification({ ImGuiToastType::Warning, 3000, "%s isn't available: %s", RRBackends::Name(target),
+                                    reason.c_str() });
+        return;
+    }
+
+    config->RRBackend = target;
+    MARK_RR_BACKENDS_CHANGED();
+
+    LOG_INFO("Switch key: Ray Reconstruction {} -> {}", RRBackends::Name(current), RRBackends::Name(target));
+    ImGui::InsertNotification({ ImGuiToastType::Info, 2000, "Ray Reconstruction: %s", RRBackends::Name(target) });
+}
+#endif
+
 void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
@@ -2179,6 +2256,14 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
 
     // Handle Inputs
     {
+#ifdef MLDN_CAPTURE
+        if (inputRRSwitch)
+        {
+            inputRRSwitch = false;
+            SwitchRRBackend(state, config);
+        }
+#endif
+
         if (inputFG)
         {
             inputFG = false;
@@ -2277,11 +2362,11 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
                 {
                     auto upscalerType = State::Instance().currentFeature->GetUpscalerType();
 
-                    if (upscalerType == Upscaler::DLSSD)
-                        comboPreset = config->DLSSDRenderPresetForAll.value_or_default();
-                    else if (upscalerType == Upscaler::DLSS || upscalerType == Upscaler::DLSS_on12)
+                    if (upscalerType == Upscaler::DLSS || upscalerType == Upscaler::DLSS_on12)
                         comboPreset = config->RenderPresetForAll.value_or_default();
                 }
+
+                dlssdComboPreset = config->DLSSDRenderPresetForAll.value_or_default();
             }
             else
             {
@@ -3532,31 +3617,35 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
     GetCurrentBackendInfo(state.api, currentBackend, &currentBackendName);
 
-    ImGui::PushItemWidth(150.0f * menuResScale);
-
-    const bool usesDlssd = currentFeature->GetUpscalerType() == Upscaler::DLSSD;
-
-    // DLSSD can't be switched to another upscaler
-    if (usesDlssd)
+    // Ray Reconstruction has its own tab, its backends are never upscalers
+    if (IsRRFeature(currentFeature))
     {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(NameWithVersion(currentFeature).c_str());
+        ImGui::TextUnformatted("Ray Reconstruction is active");
+        ImGui::SameLine();
+
+        if (ImGui::Button("Denoising tab"))
+            requestedMenuTab = "Denoising";
+
+        ShowTooltip("The game runs Ray Reconstruction, which denoises and upscales in one.\n"
+                    "Its backend and settings are in the Denoising tab");
+        return;
     }
-    else
+
+    ImGui::PushItemWidth(150.0f * menuResScale);
+
+    switch (state.api)
     {
-        switch (state.api)
-        {
-        case DX11:
-            AddDx11Backends(currentBackend);
-            break;
+    case DX11:
+        AddDx11Backends(currentBackend);
+        break;
 
-        case DX12:
-            AddDx12Backends(currentBackend);
-            break;
+    case DX12:
+        AddDx12Backends(currentBackend);
+        break;
 
-        default:
-            AddVulkanBackends(currentBackend);
-        }
+    default:
+        AddVulkanBackends(currentBackend);
     }
 
     ImGui::PopItemWidth();
@@ -3572,19 +3661,16 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
         ImGui::TextDisabled("(DRS)");
     }
 
-    if (!usesDlssd)
+    if (state.newBackend != Upscaler::Reset && state.newBackend != currentBackend)
     {
-        if (state.newBackend != Upscaler::Reset && state.newBackend != currentBackend)
+        if (state.newBackend == Upscaler::XeSS)
         {
-            if (state.newBackend == Upscaler::XeSS)
-            {
-                // Reseting them for xess
-                config->DisableReactiveMask.reset();
-                config->DlssReactiveMaskBias.reset();
-            }
-
-            MARK_ALL_BACKENDS_CHANGED();
+            // Reseting them for xess
+            config->DisableReactiveMask.reset();
+            config->DlssReactiveMaskBias.reset();
         }
+
+        MARK_UPSCALER_BACKENDS_CHANGED();
     }
 
     if (primaryGpu.dlssCapable && !state.NVNGX_DLSS_Path.has_value())
@@ -3635,7 +3721,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     // UPSCALER SPECIFIC -----------------------------
 
     // XeSS -----------------------------
-    if (currentBackend == Upscaler::XeSS && !usesDlssd)
+    if (currentBackend == Upscaler::XeSS)
     {
         ImGui::Spacing();
         if (auto ch = ScopedCollapsingHeader("XeSS Settings"); ch.IsHeaderOpen())
@@ -3692,7 +3778,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     }
 
     // FFX -----------------
-    if (!usesDlssd && (currentBackend == Upscaler::FFX || currentBackend == Upscaler::FFX_on12))
+    if (currentBackend == Upscaler::FFX || currentBackend == Upscaler::FFX_on12)
     {
         if (auto versions = GetFfxVersionList(currentBackend, state.api);
             versions != nullptr && !versions->names.empty())
@@ -4050,14 +4136,13 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     }
 
     // DLSS -----------------
-    if ((config->DLSSEnabled.value_or_default() &&
-         (currentBackend == Upscaler::DLSS || currentBackend == Upscaler::DLSS_on12) &&
-         currentFeature->Version().major > 2) ||
-        usesDlssd)
+    if (config->DLSSEnabled.value_or_default() &&
+        (currentBackend == Upscaler::DLSS || currentBackend == Upscaler::DLSS_on12) &&
+        currentFeature->Version().major > 2)
     {
         ImGui::Spacing();
 
-        auto overridden = usesDlssd ? state.dlssdPresetsOverriddenExternally : state.dlssPresetsOverriddenExternally;
+        auto overridden = state.dlssPresetsOverriddenExternally;
 
         if (overridden)
         {
@@ -4070,86 +4155,47 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Spacing();
         }
 
-        if (usesDlssd)
-        {
-            if (bool pOverride = config->DLSSDRenderPresetOverride.value_or_default();
-                ImGui::Checkbox("Render Presets Override", &pOverride))
-                config->DLSSDRenderPresetOverride = pOverride;
+        if (bool pOverride = config->RenderPresetOverride.value_or_default();
+            ImGui::Checkbox("Render Presets Override", &pOverride))
+            config->RenderPresetOverride = pOverride;
 
-            ShowTooltip("Each render preset has it strengths and weaknesses\n"
-                        "Override to potentially improve image quality\n"
-                        "Press apply after enable/disable");
+        ShowTooltip("Each render preset has it strengths and weaknesses\n"
+                    "Override to potentially improve image quality\n"
+                    "Press Apply after enable/disable");
 
-            /*
-            auto currentPresetIndex = GetPresetIndex(currentFeature, true);
+        /*
+        auto currentPresetIndex = GetPresetIndex(currentFeature, false);
 
-            if (currentPresetIndex == 0)
-                ImGui::Text("Current Preset: Default");
-            else
-                ImGui::Text("Current Preset: %c", 64 + currentPresetIndex);
-            */
-
-            ImGui::BeginDisabled(!config->DLSSDRenderPresetOverride.value_or_default() /*|| overridden*/);
-            ImGui::PushItemWidth(135.0f * menuResScale);
-
-            AddDLSSDRenderPreset("Override Preset", &comboPreset);
-
-            ImGui::PopItemWidth();
-            ImGui::EndDisabled();
-        }
+        if (currentPresetIndex == 0)
+            ImGui::Text("Current Preset: Default");
         else
-        {
-            if (bool pOverride = config->RenderPresetOverride.value_or_default();
-                ImGui::Checkbox("Render Presets Override", &pOverride))
-                config->RenderPresetOverride = pOverride;
+            ImGui::Text("Current Preset: %c", 64 + currentPresetIndex);
+        */
 
-            ShowTooltip("Each render preset has it strengths and weaknesses\n"
-                        "Override to potentially improve image quality\n"
-                        "Press Apply after enable/disable");
+        ImGui::BeginDisabled(!config->RenderPresetOverride.value_or_default() /*|| overridden*/);
 
-            /*
-            auto currentPresetIndex = GetPresetIndex(currentFeature, false);
+        ImGui::PushItemWidth(135.0f * menuResScale);
 
-            if (currentPresetIndex == 0)
-                ImGui::Text("Current Preset: Default");
-            else
-                ImGui::Text("Current Preset: %c", 64 + currentPresetIndex);
-            */
+        AddDLSSRenderPreset("Override Preset", &comboPreset);
 
-            ImGui::BeginDisabled(!config->RenderPresetOverride.value_or_default() /*|| overridden*/);
-
-            ImGui::PushItemWidth(135.0f * menuResScale);
-
-            AddDLSSRenderPreset("Override Preset", &comboPreset);
-
-            ImGui::PopItemWidth();
-            ImGui::EndDisabled();
-        }
+        ImGui::PopItemWidth();
+        ImGui::EndDisabled();
 
         ImGui::SameLine(0.0f, 6.0f);
 
         if (ImGui::Button("Apply Changes"))
         {
-            LOG_DEBUG("Applying DLSS/DLSSD preset override changes, preset index: {}", comboPreset.value_or_default());
+            LOG_DEBUG("Applying DLSS preset override changes, preset index: {}", comboPreset.value_or_default());
 
-            if (usesDlssd)
-            {
-                config->DLSSDRenderPresetForAll = comboPreset.value_or_default();
-                state.newBackend = Upscaler::DLSSD;
-            }
-            else
-            {
-                config->RenderPresetForAll = comboPreset.value_or_default();
-                state.newBackend = currentBackend;
-            }
+            config->RenderPresetForAll = comboPreset.value_or_default();
+            state.newBackend = currentBackend;
 
-            MARK_ALL_BACKENDS_CHANGED();
+            MARK_UPSCALER_BACKENDS_CHANGED();
         }
 
         ImGui::Spacing();
 
-        if (auto ch = ScopedCollapsingHeader(usesDlssd ? "Advanced DLSSD Settings" : "Advanced DLSS Settings");
-            ch.IsHeaderOpen())
+        if (auto ch = ScopedCollapsingHeader("Advanced DLSS Settings"); ch.IsHeaderOpen())
         {
             ScopedIndent indent {};
             ImGui::Spacing();
@@ -4166,24 +4212,13 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Spacing();
             ImGui::PushItemWidth(135.0f * menuResScale);
 
-            if (usesDlssd)
-            {
-                AddDLSSDRenderPreset("DLAA Preset", &config->DLSSDRenderPresetDLAA);
-                AddDLSSDRenderPreset("UltraQ Preset", &config->DLSSDRenderPresetUltraQuality);
-                AddDLSSDRenderPreset("Quality Preset", &config->DLSSDRenderPresetQuality);
-                AddDLSSDRenderPreset("Balanced Preset", &config->DLSSDRenderPresetBalanced);
-                AddDLSSDRenderPreset("Perf Preset", &config->DLSSDRenderPresetPerformance);
-                AddDLSSDRenderPreset("UltraP Preset", &config->DLSSDRenderPresetUltraPerformance);
-            }
-            else
-            {
-                AddDLSSRenderPreset("DLAA Preset", &config->RenderPresetDLAA);
-                AddDLSSRenderPreset("UltraQ Preset", &config->RenderPresetUltraQuality);
-                AddDLSSRenderPreset("Quality Preset", &config->RenderPresetQuality);
-                AddDLSSRenderPreset("Balanced Preset", &config->RenderPresetBalanced);
-                AddDLSSRenderPreset("Perf Preset", &config->RenderPresetPerformance);
-                AddDLSSRenderPreset("UltraP Preset", &config->RenderPresetUltraPerformance);
-            }
+            AddDLSSRenderPreset("DLAA Preset", &config->RenderPresetDLAA);
+            AddDLSSRenderPreset("UltraQ Preset", &config->RenderPresetUltraQuality);
+            AddDLSSRenderPreset("Quality Preset", &config->RenderPresetQuality);
+            AddDLSSRenderPreset("Balanced Preset", &config->RenderPresetBalanced);
+            AddDLSSRenderPreset("Perf Preset", &config->RenderPresetPerformance);
+            AddDLSSRenderPreset("UltraP Preset", &config->RenderPresetUltraPerformance);
+
             ImGui::PopItemWidth();
             ImGui::EndDisabled();
 
@@ -4192,6 +4227,862 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
         }
     }
 }
+
+// RAY RECONSTRUCTION -----------------------------
+
+// Before the first feature the API isn't known yet, the swapchain's is the best guess
+static API RRApi(const State& state) { return state.api != API::NotSelected ? state.api : state.swapchainApi; }
+
+// The DLSS Ray Reconstruction box: while DLSSD runs, or before the game creates Ray Reconstruction when DLSS will
+// serve it (the presets apply at creation)
+static bool RRDlssShown(const State& state, IFeature* feature)
+{
+    if (IsRRFeature(feature) && feature->IsInited())
+        return feature->GetUpscalerType() == Upscaler::DLSSD;
+
+    return RRBackends::Resolve(RRApi(state)) == RRBackend::DLSS;
+}
+
+// The MLDN box: while MLDN runs, or before the game creates Ray Reconstruction when MLDN will serve it (the settings
+// apply at creation)
+static bool RRMldnShown(const State& state, IFeature* feature)
+{
+    if (IsRRFeature(feature) && feature->IsInited())
+        return feature->GetUpscalerType() == Upscaler::MLDN;
+
+    return RRBackends::Resolve(RRApi(state)) == RRBackend::MLDN;
+}
+
+// Show advanced settings: the Tunables box while MLDN is shown, and in capture builds the Developer tools box whenever
+// nr_mldn.dll is loaded (capture covers DLSS Ray Reconstruction too)
+static bool RRAdvancedOffered(const State& state, IFeature* feature)
+{
+#ifdef MLDN_CAPTURE
+    if (MlDnSdk::Api() != nullptr)
+        return true;
+#endif
+
+    return RRMldnShown(state, feature);
+}
+
+void MenuCommon::RenderRRStateMessage(RenderMenuContext& ctx)
+{
+    auto& currentFeature = ctx.currentFeature;
+
+    ImGui::PushTextWrapPos(0.0f);
+
+    if (!IsRRFeature(currentFeature) || !currentFeature->IsInited())
+    {
+        if (RRBackends::AnyAvailable(RRApi(ctx.state)))
+            ImGui::TextUnformatted("The game hasn't requested Ray Reconstruction. Turn it on in the game's options, "
+                                   "most games need DLSS selected as the upscaler first.");
+        else
+            ImGui::TextUnformatted("Ray Reconstruction isn't offered to the game, none of its backends is available.");
+
+        ImGui::Spacing();
+    }
+    else if (currentFeature->IsFrozen())
+    {
+        ImGui::TextUnformatted("Ray Reconstruction is active, but currently not used by the game.");
+        ImGui::Spacing();
+    }
+
+    ImGui::PopTextWrapPos();
+}
+
+void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
+{
+    auto& state = ctx.state;
+    auto config = ctx.config;
+    auto& currentFeature = ctx.currentFeature;
+    auto& menuResScale = ctx.menuResScale;
+
+    const API api = RRApi(state);
+    const RRBackend resolved = RRBackends::Resolve(api);
+
+    SectionTitle("Ray Reconstruction");
+
+    std::vector<MenuOption<RRBackend>> options;
+    options.push_back({ RRBackend::Auto,
+                        StrFmt("Auto (%s)", resolved == RRBackend::Auto ? "none" : RRBackends::Name(resolved)),
+                        "DLSS if available, else MLDN" });
+
+    for (const auto backend : { RRBackend::DLSS, RRBackend::MLDN })
+    {
+        std::string reason;
+        MenuOption<RRBackend> option { backend, RRBackends::Name(backend) };
+        option.set_disabled(!RRBackends::Available(backend, api, &reason), reason);
+        options.push_back(option);
+    }
+
+    ImGui::PushItemWidth(150.0f * menuResScale);
+    PopulateCombo("Backend", config->RRBackend, options);
+    ImGui::PopItemWidth();
+
+    ShowTooltip("Who serves the game's Ray Reconstruction, it denoises and upscales in one.\n"
+                "Kept apart from the upscaler, an unavailable choice falls back to the other backend");
+
+    // Only the Ray Reconstruction handles are recreated, and only when what they resolve to changes
+    if (RRBackends::Resolve(api) != resolved)
+        MARK_RR_BACKENDS_CHANGED();
+
+    if (IsRRFeature(currentFeature) && currentFeature->IsInited())
+    {
+        ImGui::Spacing();
+
+        ImGui::Text("Active: %s", NameWithVersion(currentFeature).c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("%dx%d -> %dx%d (%.2fx)", currentFeature->RenderWidth(), currentFeature->RenderHeight(),
+                            currentFeature->TargetWidth(), currentFeature->TargetHeight(),
+                            (float) currentFeature->TargetWidth() / (float) currentFeature->RenderWidth());
+
+        if (currentFeature->DynamicResolution())
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(DRS)");
+        }
+
+        const RRBackend active = RRBackends::FromFeatureType(currentFeature->GetUpscalerType());
+        const auto changing = state.changeBackend.find(currentFeature->Handle()->Id);
+
+        if (changing != state.changeBackend.end() && changing->second)
+            ImGui::TextColored(StatusWarn(), "Switching to %s", RRBackends::Name(RRBackends::Resolve(api)));
+        else if (active == RRBackend::Auto)
+            ImGui::TextColored(StatusWarn(), "No Ray Reconstruction backend could start, %s runs without a denoiser",
+                               currentFeature->Name().c_str());
+        else if (resolved != RRBackend::Auto && active != resolved)
+            ImGui::TextColored(StatusWarn(), "%s could not start, %s runs instead", RRBackends::Name(resolved),
+                               RRBackends::Name(active));
+    }
+
+    ImGui::Spacing();
+
+    if (ImGui::BeginTable("rrAvailability", 2, ImGuiTableFlags_SizingFixedFit))
+    {
+        for (const auto backend : { RRBackend::DLSS, RRBackend::MLDN })
+        {
+            std::string reason;
+            const bool available = RRBackends::Available(backend, api, &reason);
+
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(RRBackends::Name(backend));
+
+            ImGui::TableNextColumn();
+            if (available)
+                ImGui::TextColored(StatusOk(), "Available");
+            else
+                ImGui::TextDisabled("%s", reason.c_str());
+        }
+
+        ImGui::EndTable();
+    }
+
+    // What nr_mldn.dll offers, a model that can't run on this GPU says why
+    if (MlDnSdk::Api() != nullptr)
+    {
+        ImGui::TextDisabled("%s", MlDnSdk::Version().c_str());
+
+        for (const auto& model : MlDnSdk::Models(state.currentD3D12Device))
+        {
+            if (model.verdict == MLDN_VERDICT_COMPATIBLE)
+                ImGui::BulletText("%s", model.name.c_str());
+            else
+                ImGui::BulletText("%s: %s", model.name.c_str(), model.verdictReason.c_str());
+        }
+    }
+
+    // The tunables (and the developer tools) stay hidden until asked for, changed values apply either way
+    if (RRAdvancedOffered(state, currentFeature))
+    {
+        ImGui::Spacing();
+
+        if (bool advanced = config->RRShowAdvanced.value_or_default();
+            ImGui::Checkbox("Show advanced settings", &advanced))
+            config->RRShowAdvanced = advanced;
+
+#ifdef MLDN_CAPTURE
+        ShowTooltip("MLDN's tunables and the developer tools.\nChanged tunables apply whether they are shown or not");
+#else
+        ShowTooltip("MLDN's tunables.\nChanged tunables apply whether they are shown or not");
+#endif
+    }
+}
+
+void MenuCommon::RenderRRDlssSettings(RenderMenuContext& ctx)
+{
+    auto& state = ctx.state;
+    auto config = ctx.config;
+    auto& menuResScale = ctx.menuResScale;
+
+    SectionTitle("DLSS Ray Reconstruction");
+
+    const auto overridden = state.dlssdPresetsOverriddenExternally;
+
+    if (overridden)
+    {
+        ImGui::TextColored(StatusWarn(), "Presets are overridden externally");
+        ShowTooltip("This usually happens due to using tools\n"
+                    "such as Nvidia App or Nvidia Inspector");
+
+        ImGui::Spacing();
+    }
+
+    if (bool pOverride = config->DLSSDRenderPresetOverride.value_or_default();
+        ImGui::Checkbox("Render Presets Override", &pOverride))
+        config->DLSSDRenderPresetOverride = pOverride;
+
+    ShowTooltip("Each render preset has it strengths and weaknesses\n"
+                "Override to potentially improve image quality\n"
+                "Press Apply after enable/disable");
+
+    ImGui::BeginDisabled(!config->DLSSDRenderPresetOverride.value_or_default() /*|| overridden*/);
+    ImGui::PushItemWidth(135.0f * menuResScale);
+
+    AddDLSSDRenderPreset("Override Preset", &dlssdComboPreset);
+
+    ImGui::PopItemWidth();
+    ImGui::EndDisabled();
+
+    ImGui::SameLine(0.0f, 6.0f);
+
+    if (ImGui::Button("Apply Changes"))
+    {
+        LOG_DEBUG("Applying DLSSD preset override changes, preset index: {}", dlssdComboPreset.value_or_default());
+
+        config->DLSSDRenderPresetForAll = dlssdComboPreset.value_or_default();
+
+        MARK_RR_BACKENDS_CHANGED();
+    }
+
+    ImGui::Spacing();
+
+    if (auto ch = ScopedCollapsingHeader("Advanced DLSSD Settings"); ch.IsHeaderOpen())
+    {
+        ScopedIndent indent {};
+        ImGui::Spacing();
+
+        bool appIdOverride = config->UseGenericAppIdWithDlss.value_or_default();
+        if (ImGui::Checkbox("Use Generic App Id with DLSS", &appIdOverride))
+            config->UseGenericAppIdWithDlss = appIdOverride;
+
+        ShowTooltip("Use generic appid with NGX\n"
+                    "Fixes OptiScaler preset override not working with certain games\n"
+                    "Requires a game restart");
+
+        ImGui::BeginDisabled(!config->DLSSDRenderPresetOverride.value_or_default() || overridden);
+        ImGui::Spacing();
+        ImGui::PushItemWidth(135.0f * menuResScale);
+
+        AddDLSSDRenderPreset("DLAA Preset", &config->DLSSDRenderPresetDLAA);
+        AddDLSSDRenderPreset("UltraQ Preset", &config->DLSSDRenderPresetUltraQuality);
+        AddDLSSDRenderPreset("Quality Preset", &config->DLSSDRenderPresetQuality);
+        AddDLSSDRenderPreset("Balanced Preset", &config->DLSSDRenderPresetBalanced);
+        AddDLSSDRenderPreset("Perf Preset", &config->DLSSDRenderPresetPerformance);
+        AddDLSSDRenderPreset("UltraP Preset", &config->DLSSDRenderPresetUltraPerformance);
+
+        ImGui::PopItemWidth();
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
+        ImGui::Spacing();
+    }
+}
+
+static MlDnFeature* ActiveMldn(IFeature* feature)
+{
+    if (!IsRRFeature(feature) || !feature->IsInited() || feature->GetUpscalerType() != Upscaler::MLDN)
+        return nullptr;
+
+    return dynamic_cast<MlDnFeature*>(feature);
+}
+
+static const char* RRUpscalerName(RRUpscaler upscaler)
+{
+    switch (upscaler)
+    {
+    case RRUpscaler::FSR4:
+        return "FSR 4";
+
+    case RRUpscaler::FSR3:
+        return "FSR 3";
+
+    case RRUpscaler::DLSS:
+        return "DLSS";
+
+    case RRUpscaler::Display:
+        return "MLDN display stage";
+
+    default:
+        return "Auto";
+    }
+}
+
+void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
+{
+    auto& state = ctx.state;
+    auto config = ctx.config;
+    auto& menuResScale = ctx.menuResScale;
+
+    // Changes go to the config, the feature applies them on the game's render thread from its next frame
+    auto* mldn = ActiveMldn(ctx.currentFeature);
+    const auto status = mldn != nullptr ? mldn->GetStatus() : MlDnFeature::Status {};
+    ID3D12Device* device = state.currentD3D12Device;
+    const auto models = MlDnSdk::Models(device);
+
+    SectionTitle("MLDN");
+
+    ImGui::PushItemWidth(200.0f * menuResScale);
+
+    // Model: Auto is the SDK's default, the newest stable model
+    const MlDnSdk::Model* newest = nullptr;
+
+    for (const auto& model : models)
+    {
+        if (model.status == MLDN_MODEL_STATUS_STABLE &&
+            (newest == nullptr || model.id.family > newest->id.family ||
+             (model.id.family == newest->id.family && model.id.version > newest->id.version)))
+            newest = &model;
+    }
+
+    const std::string modelCode = config->MLDNModel.value_or_default();
+    const MlDnSdk::Model* configured = newest;
+
+    {
+        std::vector<MenuOption<std::string>> options;
+        options.push_back({ "auto", StrFmt("Auto (%s)", newest != nullptr ? newest->name.c_str() : "none"),
+                            "The newest stable model" });
+
+        for (const auto& model : models)
+        {
+            MenuOption<std::string> option { MlDnSdk::VersionString(model.id.version), model.name };
+
+            if (model.status == MLDN_MODEL_STATUS_DEPRECATED)
+                option.label += " (deprecated)";
+#ifdef MLDN_CAPTURE
+            else if (model.status == MLDN_MODEL_STATUS_DEVELOPMENT) // model blobs, the developer build of the DLL
+                option.label += " (development)";
+#endif
+
+            option.set_disabled(model.verdict != MLDN_VERDICT_COMPATIBLE, model.verdictReason);
+
+            if (option.value == modelCode)
+                configured = &model;
+
+            options.push_back(option);
+        }
+
+        PopulateCombo("Model", config->MLDNModel, options);
+        ShowTooltip("Which MLDN version denoises.\n"
+                    "Switching drops the denoiser's history, it builds up again over a few frames");
+    }
+
+    // Upscaler
+    // DLSS upscales MLDN's image where the device has it. Vulkan: the running feature's device, before MLDN runs the
+    // primary GPU
+    std::string dlssWhy;
+    const bool dlss = state.api != Vulkan ? MlDnFeatureDx12::DlssUpscalingAvailable(device, &dlssWhy)
+                      : mldn != nullptr   ? mldn->DlssUsable(&dlssWhy)
+                                          : MlDnFeature::DlssAvailable(nullptr, &dlssWhy);
+    const RRUpscaler asked = config->MLDNUpscaler.value_or_default();
+
+    {
+        const bool displayStage =
+            mldn != nullptr ? status.displayStage
+                            : configured != nullptr && (configured->capabilities & MLDN_MODEL_CAP_DISPLAY_STAGE) != 0;
+
+        std::vector<MenuOption<RRUpscaler>> options;
+        options.push_back({ RRUpscaler::Auto, dlss ? "Auto (DLSS)" : "Auto (FSR)", "DLSS on NVIDIA, else the newest FSR" });
+        options.push_back({ RRUpscaler::FSR4, "FSR 4", "FSR 4 where the GPU runs it, else the newest FSR available" });
+        options.push_back({ RRUpscaler::FSR3, "FSR 3", "FSR 3.1" });
+
+        MenuOption<RRUpscaler> dlssOption { RRUpscaler::DLSS, "DLSS", "NVIDIA's DLSS upscales the denoised image" };
+        dlssOption.set_disabled(!dlss, dlssWhy);
+        options.push_back(dlssOption);
+
+        MenuOption<RRUpscaler> displayOption { RRUpscaler::Display, "MLDN display stage",
+                                               "MLDN's own upscaler, no FSR or DLSS.\n"
+                                               "Faster, good for simpler scenes" };
+        displayOption.set_hidden(!displayStage && asked != RRUpscaler::Display);
+        options.push_back(displayOption);
+
+        PopulateCombo("Upscaler", config->MLDNUpscaler, options);
+        ShowTooltip("What upscales the denoised image to the output resolution");
+    }
+
+    if (asked == RRUpscaler::DLSS || (asked == RRUpscaler::Auto && dlss))
+    {
+        AddDLSSRenderPreset("DLSS Preset", &config->MLDNDlssPreset);
+        ShowTooltip("The render preset DLSS upscales with, a change restarts DLSS");
+    }
+
+    // One sharpness for every upscaler
+    float sharpness = config->MLDNSharpness.value_or_default();
+
+    if (ImGui::SliderFloat("Sharpness", &sharpness, 0.0f, 1.0f, "%.2f"))
+        config->MLDNSharpness = sharpness;
+
+    ShowTooltip("Sharpening after the upscale, 0 = off.\n"
+                "FSR uses its own sharpening, DLSS and the display stage OptiScaler's RCAS\n"
+                "(its method is in the Upscaling tab's Sharpness box)");
+
+    ImGui::PopItemWidth();
+    ImGui::Spacing();
+
+    // What runs, and what was asked for
+    ImGui::PushTextWrapPos(0.0f);
+
+    if (mldn != nullptr)
+    {
+        ImGui::Text("%s, upscaled by %s", status.model.c_str(), status.upscaler.empty() ? "..." : status.upscaler.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("(asked: %s)", RRUpscalerName(asked));
+
+        if (!status.derived.empty())
+        {
+            ImGui::TextDisabled("Derived: %s", status.derived.c_str());
+            ShowTooltip("The game doesn't send these, MLDN works them out from its other inputs");
+        }
+
+        if (!status.note.empty())
+            ImGui::TextColored(StatusWarn(), "%s", status.note.c_str());
+    }
+    else
+    {
+        ImGui::TextDisabled("Applies when the game creates Ray Reconstruction");
+    }
+
+    ImGui::PopTextWrapPos();
+}
+
+static bool SameTunableValue(double a, double b) { return std::abs(a - b) <= 1e-6 * std::max(1.0, std::abs(b)); }
+
+// A slider's format for the key's unit
+static std::string TunableFormat(const MlDnFeature::Setting& setting)
+{
+    const double range = setting.maxValue - setting.minValue;
+    std::string format = setting.type == MLDN_SETTING_TYPE_INT ? "%d"
+                         : range <= 1.0                         ? "%.3f"
+                         : range <= 20.0                        ? "%.2f"
+                                                                : "%.1f";
+
+    if (setting.unit == "percent")
+        format += "%%";
+    else if (!setting.unit.empty() && setting.unit != "ratio")
+        format += " " + setting.unit;
+
+    return format;
+}
+
+static std::string TunableValueText(const MlDnFeature::Setting& setting, double value)
+{
+    switch (setting.type)
+    {
+    case MLDN_SETTING_TYPE_BOOL:
+        return value != 0.0 ? "on" : "off";
+
+    case MLDN_SETTING_TYPE_ENUM:
+        for (size_t i = 0; i < setting.enumValues.size(); i++)
+        {
+            if (setting.enumValues[i] == (int32_t) value)
+                return setting.enumNames[i];
+        }
+
+        return std::format("{}", value);
+
+    case MLDN_SETTING_TYPE_INT:
+        return std::format("{}", (int) value);
+
+    default:
+        return std::format("{:.3g}", value) + (setting.unit.empty() || setting.unit == "ratio" ? "" : " " + setting.unit);
+    }
+}
+
+void MenuCommon::RenderRRTunables(RenderMenuContext& ctx)
+{
+    auto& menuResScale = ctx.menuResScale;
+
+    // The menu edits [MLDN.Settings], the feature applies it on the render thread (only to keys the model exposes)
+    auto* mldn = ActiveMldn(ctx.currentFeature);
+    const auto saved = MlDnSettings::All();
+
+    SectionTitle("Tunables");
+
+    ImGui::PushTextWrapPos(0.0f);
+
+    if (mldn == nullptr)
+    {
+        ImGui::TextDisabled("The model's tunables are listed while MLDN runs");
+
+        if (!saved.empty())
+            ImGui::TextDisabled("%zu changed value(s) saved", saved.size());
+
+        ImGui::PopTextWrapPos();
+        return;
+    }
+
+    const auto status = mldn->GetStatus();
+
+    if (status.tunables.empty())
+    {
+        ImGui::Text("%s runs its defaults (no tunables)", status.model.c_str());
+
+        if (!saved.empty())
+            ImGui::TextDisabled("%zu saved value(s) are kept for the models that expose them", saved.size());
+
+        ImGui::PopTextWrapPos();
+        return;
+    }
+
+    ImGui::PopTextWrapPos();
+
+    auto draw = [&](const MlDnFeature::Setting& setting)
+    {
+        const auto it = saved.find(setting.key);
+        const double current = it != saved.end() ? it->second : setting.value;
+        const std::string id = setting.label + "##" + setting.key;
+        std::optional<double> edited;
+
+        switch (setting.type)
+        {
+        case MLDN_SETTING_TYPE_BOOL:
+        {
+            bool value = current != 0.0;
+
+            if (ImGui::Checkbox(id.c_str(), &value))
+                edited = value ? 1.0 : 0.0;
+
+            break;
+        }
+
+        case MLDN_SETTING_TYPE_ENUM:
+        {
+            const std::string preview = TunableValueText(setting, current);
+
+            if (ImGui::BeginCombo(id.c_str(), preview.c_str()))
+            {
+                for (size_t i = 0; i < setting.enumValues.size(); i++)
+                {
+                    if (ImGui::Selectable(setting.enumNames[i].c_str(), setting.enumValues[i] == (int32_t) current))
+                        edited = setting.enumValues[i];
+                }
+
+                ImGui::EndCombo();
+            }
+
+            break;
+        }
+
+        case MLDN_SETTING_TYPE_INT:
+        {
+            int value = (int) current;
+            const bool changed = setting.maxValue > setting.minValue
+                                     ? ImGui::SliderInt(id.c_str(), &value, (int) setting.minValue,
+                                                        (int) setting.maxValue, TunableFormat(setting).c_str())
+                                     : ImGui::InputInt(id.c_str(), &value);
+
+            if (changed)
+                edited = value;
+
+            break;
+        }
+
+        default:
+        {
+            float value = (float) current;
+            const bool changed = setting.maxValue > setting.minValue
+                                     ? ImGui::SliderFloat(id.c_str(), &value, (float) setting.minValue,
+                                                          (float) setting.maxValue, TunableFormat(setting).c_str())
+                                     : ImGui::InputFloat(id.c_str(), &value);
+
+            if (changed)
+                edited = value;
+
+            break;
+        }
+        }
+
+        std::string tip = setting.description;
+        tip += (tip.empty() ? "" : "\n") + std::string("Default: ") + TunableValueText(setting, setting.defaultValue);
+
+        if ((setting.flags & MLDN_SETTING_FLAG_RESETS_HISTORY) != 0)
+            tip += "\nA change restarts the denoiser's history";
+
+        if ((setting.flags & MLDN_SETTING_FLAG_REQUIRES_RECREATE) != 0)
+            tip += "\nApplies when MLDN restarts";
+
+        ShowTooltip(tip.c_str());
+
+        if (!SameTunableValue(current, setting.defaultValue))
+        {
+            ImGui::SameLine();
+
+            if (ImGui::SmallButton(("Default##" + setting.key).c_str()))
+                edited = setting.defaultValue;
+        }
+
+        // Only changed values are saved
+        if (edited.has_value())
+        {
+            if (SameTunableValue(edited.value(), setting.defaultValue))
+                MlDnSettings::Erase(setting.key);
+            else
+                MlDnSettings::Set(setting.key, edited.value());
+        }
+    };
+
+    // Player keys always, the tuning and debug keys with developer tools (capture builds)
+#ifdef MLDN_CAPTURE
+    const bool developer = ctx.config->RRDeveloperTools.value_or_default();
+#else
+    constexpr bool developer = false;
+#endif
+    const std::pair<uint32_t, const char*> groups[] = { { MLDN_SETTING_CATEGORY_USER, nullptr },
+                                                        { MLDN_SETTING_CATEGORY_TUNING, "Tuning" },
+                                                        { MLDN_SETTING_CATEGORY_DEBUG, "Debug" } };
+
+    ImGui::PushItemWidth(180.0f * menuResScale);
+
+    for (const auto& [category, title] : groups)
+    {
+        if (category != MLDN_SETTING_CATEGORY_USER && !developer)
+            continue;
+
+        if (std::ranges::none_of(status.tunables, [&](const auto& setting) { return setting.category == category; }))
+            continue;
+
+        if (title != nullptr)
+        {
+            ImGui::Spacing();
+            ImGui::SeparatorText(title);
+        }
+
+        for (const auto& setting : status.tunables)
+        {
+            if (setting.category == category)
+                draw(setting);
+        }
+    }
+
+    ImGui::PopItemWidth();
+    ImGui::Spacing();
+
+    // The family's saved values ("v7.")
+    const auto& firstKey = status.tunables.front().key;
+    const std::string family = firstKey.substr(0, firstKey.find('.') + 1);
+    const bool anySaved = std::ranges::any_of(saved, [&](const auto& entry) { return entry.first.rfind(family, 0) == 0; });
+
+    ImGui::BeginDisabled(!anySaved);
+
+    if (ImGui::Button("Reset to defaults"))
+        MlDnSettings::ErasePrefix(family);
+
+    ImGui::EndDisabled();
+    ShowTooltip("Back to the model's defaults.\nSave writes the changed values to the ini ([MLDN.Settings])");
+}
+
+#ifdef MLDN_CAPTURE
+// Capture builds only: the models' tuning and debug keys, model blobs and capture
+void MenuCommon::RenderRRDeveloperTools(RenderMenuContext& ctx)
+{
+    auto config = ctx.config;
+    auto& menuResScale = ctx.menuResScale;
+
+    SectionTitle("Developer tools");
+
+    if (bool developer = config->RRDeveloperTools.value_or_default();
+        ImGui::Checkbox("Show developer tools", &developer))
+        config->RRDeveloperTools = developer;
+
+    ShowTooltip("The models' tuning and debug keys in Tunables, the switch key, model blobs and capture.\n"
+                "MLDN takes model blobs only when this is on as the game starts (Save, then restart)");
+
+    if (!config->RRDeveloperTools.value_or_default())
+        return;
+
+    // A / B by eye: the same switch as the Backend choice, with the menu closed
+    ImGui::Spacing();
+    ImGui::SeparatorText("Backend switch");
+
+    static auto switchKey = Keybind("Switch key", 21);
+    switchKey.Render(config->RRSwitchKey);
+
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Flips Ray Reconstruction between DLSS and MLDN, as the Backend choice does");
+    ImGui::PopTextWrapPos();
+
+    // Model blobs: registered now and at every start, picked in the MLDN box
+    ImGui::Spacing();
+    ImGui::SeparatorText("Model blobs");
+
+    const bool developerInstance = MlDnSdk::Developer();
+
+    if (!developerInstance)
+    {
+        ImGui::PushTextWrapPos(0.0f);
+
+        if (MlDnSdk::Api() != nullptr && !MlDnSdk::DeveloperDll())
+            ImGui::TextColored(StatusWarn(), "This nr_mldn.dll is the public build: model blobs and the tuning and "
+                                             "debug keys need its developer build");
+        else
+            ImGui::TextColored(StatusWarn(), "Developer tools were off when the game started, Save and restart to "
+                                             "register model blobs");
+
+        ImGui::PopTextWrapPos();
+    }
+
+    static char blobPath[MAX_PATH] = {};
+    static std::string blobResult;
+
+    ImGui::PushItemWidth(260.0f * menuResScale);
+    ImGui::InputTextWithHint("##mldnBlob", "Path to a model blob (.bin)", blobPath, sizeof(blobPath));
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
+
+    ImGui::BeginDisabled(!developerInstance || blobPath[0] == 0);
+
+    if (ImGui::Button("Register"))
+    {
+        std::string path = blobPath;
+        std::erase(path, '"');
+
+        if (std::string result; MlDnSdk::RegisterModel(string_to_wstring(path), &result))
+        {
+            // Registered again at every start
+            std::string list = config->MLDNExternalModels.value_or("");
+
+            if (("|" + list + "|").find("|" + path + "|") == std::string::npos)
+                config->MLDNExternalModels = list.empty() ? path : list + "|" + path;
+
+            blobResult = "Registered as " + result + ", pick it in the MLDN box";
+            blobPath[0] = 0;
+        }
+        else
+        {
+            blobResult = "Not registered: " + result;
+        }
+    }
+
+    ImGui::EndDisabled();
+
+    if (!blobResult.empty())
+    {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", blobResult.c_str());
+        ImGui::PopTextWrapPos();
+    }
+
+    std::vector<std::string> paths;
+    const std::string list = config->MLDNExternalModels.value_or("");
+
+    for (size_t start = 0; start < list.size();)
+    {
+        const size_t end = std::min(list.find('|', start), list.size());
+
+        if (end > start)
+            paths.push_back(list.substr(start, end - start));
+
+        start = end + 1;
+    }
+
+    for (size_t i = 0; i < paths.size(); i++)
+    {
+        ImGui::BulletText("%s", paths[i].c_str());
+        ImGui::SameLine();
+
+        if (ImGui::SmallButton(StrFmt("Forget##blob%zu", i).c_str()))
+        {
+            std::string kept;
+
+            for (size_t j = 0; j < paths.size(); j++)
+            {
+                if (j != i)
+                    kept += (kept.empty() ? "" : "|") + paths[j];
+            }
+
+            if (kept.empty())
+                config->MLDNExternalModels.reset();
+            else
+                config->MLDNExternalModels = kept;
+        }
+
+        ShowTooltip("Not registered at the next start, this session keeps it");
+    }
+
+    // The Ray Reconstruction inputs (DLSS Ray Reconstruction or MLDN), training data and replays
+    ImGui::Spacing();
+    ImGui::SeparatorText("Capture");
+
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", MlDnCapture::Status().c_str());
+    ImGui::TextDisabled("Folder: %s", MlDnCapture::Folder().c_str());
+    ImGui::PopTextWrapPos();
+
+    if (ImGui::Button("Snapshot"))
+        MlDnCapture::RequestSnapshot();
+
+    ShowTooltip("Every input and the output of the next frame");
+
+    ImGui::SameLine();
+
+    if (ImGui::Button("Burst"))
+        MlDnCapture::RequestBurst(config->MLDNBurstDelay.value_or_default());
+
+    ShowTooltip("Burst frames in a row, after the delay below: close the menu and move.\n"
+                "The burst key starts one at once");
+
+    ImGui::PushItemWidth(180.0f * menuResScale);
+
+    if (int frames = config->MLDNBurstFrames.value_or_default(); ImGui::SliderInt("Burst frames", &frames, 1, 240))
+        config->MLDNBurstFrames = frames;
+
+    if (float delay = config->MLDNBurstDelay.value_or_default();
+        ImGui::SliderFloat("Burst delay", &delay, 0.0f, 10.0f, "%.0f s"))
+        config->MLDNBurstDelay = delay;
+
+    static auto burstKey = Keybind("Burst key", 20);
+    burstKey.Render(config->MLDNBurstKey);
+
+    if (bool autoBurst = config->MLDNAutoBurst.value_or_default(); ImGui::Checkbox("Auto bursts", &autoBurst))
+        config->MLDNAutoBurst = autoBurst;
+
+    ShowTooltip("A burst every few seconds, saved: from the first frame on the next start (scripted captures)");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(100.0f * menuResScale);
+
+    if (int every = config->MLDNAutoBurstSeconds.value_or_default(); ImGui::SliderInt("every", &every, 1, 60, "%d s"))
+        config->MLDNAutoBurstSeconds = every;
+
+    if (int stats = config->MLDNStatsEveryN.value_or_default(); ImGui::SliderInt("Stats every", &stats, 0, 600))
+        config->MLDNStatsEveryN = stats;
+
+    ShowTooltip("An [MLDN_STATS] log line every N frames: non-finite and FP16-overflow counts, luminance "
+                "percentiles, fireflies. 0 = off");
+
+    static char captureDir[MAX_PATH] = {};
+    static bool captureDirRead = false;
+
+    if (!captureDirRead)
+    {
+        captureDirRead = true;
+        strncpy_s(captureDir, config->MLDNCaptureDir.value_or("").c_str(), _TRUNCATE);
+    }
+
+    ImGui::InputTextWithHint("Folder", "mldn_captures next to OptiScaler", captureDir, sizeof(captureDir));
+
+    if (ImGui::IsItemDeactivatedAfterEdit())
+    {
+        if (captureDir[0] == 0)
+            config->MLDNCaptureDir.reset();
+        else
+            config->MLDNCaptureDir = std::string(captureDir);
+    }
+
+    ShowTooltip("Where captures go, a new session folder per game start.\n"
+                "A change applies before the session's first capture");
+
+    ImGui::PopItemWidth();
+}
+#endif
 
 // Draws a line wherever an integer slider switches to the next step, so it's visible where to click
 static void DrawSliderStepMarks(const ImVec2& framePos, float frameWidth, float frameHeight, int stepCount)
@@ -6885,6 +7776,17 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
     // SHARPNESS -----------------------------
     SectionTitle("Sharpness");
 
+    // MLDN has one sharpness for all its upscalers, in its own box
+    if (currentFeature->GetUpscalerType() == Upscaler::MLDN)
+    {
+        ImGui::TextUnformatted("MLDN's sharpness is in the Denoising tab");
+
+        if (ImGui::Button("Denoising tab##sharpness"))
+            requestedMenuTab = "Denoising";
+
+        return;
+    }
+
     if (bool overrideSharpness = config->OverrideSharpness.value_or_default();
         ImGui::Checkbox("Override", &overrideSharpness))
     {
@@ -7312,11 +8214,8 @@ void MenuCommon::RenderOutputScalingSettings(RenderMenuContext& ctx)
 
             config->OutputScalingDownscaler = _ssDownsampler;
 
-            const bool usesDlssd = currentFeature->GetUpscalerType() == Upscaler::DLSSD;
-            if (usesDlssd)
-                state.newBackend = Upscaler::DLSSD;
-            else
-                state.newBackend = currentBackend;
+            // Ray Reconstruction handles come back with their own backend
+            state.newBackend = currentBackend;
 
             MARK_ALL_BACKENDS_CHANGED();
         }
@@ -9300,6 +10199,18 @@ const MenuCommon::MenuBox* MenuCommon::GetMenuBoxes(size_t& count)
         { "magnifier", "Upscaling", "Magnifier",
           [](RenderMenuContext& c) { if (IsUpscalerActive(c.currentFeature)) RenderCard(c, RenderMagnifierSettings); } },
 
+        { "rr_backend", "Denoising", "Ray Reconstruction", [](RenderMenuContext& c) { RenderCard(c, RenderRRBackendSettings); } },
+        { "rr_dlss", "Denoising", "DLSS Ray Reconstruction",
+          [](RenderMenuContext& c) { if (RRDlssShown(c.state, c.currentFeature)) RenderCard(c, RenderRRDlssSettings); } },
+        { "rr_mldn", "Denoising", "MLDN",
+          [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature)) RenderCard(c, RenderRRMldnSettings); } },
+        { "rr_tunables", "Denoising", "Tunables",
+          [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature) && c.config->RRShowAdvanced.value_or_default()) RenderCard(c, RenderRRTunables); } },
+#ifdef MLDN_CAPTURE
+        { "rr_dev", "Denoising", "Developer tools",
+          [](RenderMenuContext& c) { if (MlDnSdk::Api() != nullptr && c.config->RRShowAdvanced.value_or_default()) RenderCard(c, RenderRRDeveloperTools); } },
+#endif
+
         { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) { RenderCard(c, RenderFrameGenerationSelection); } },
         { "fg_fsrfg", "Frame Gen", "FSR FG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_xefg", "Frame Gen", "XeFG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
@@ -9532,6 +10443,8 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     static const Tab tabs[] = {
         { "main", "Custom", RenderCustomTab },
         { "main", "Upscaling", RenderUpscalerStateMessage },
+        // Ray Reconstruction's tab, the full name doesn't fit the sidebar
+        { "main", "Denoising", RenderRRStateMessage },
         { "main", "Frame Gen" },
         { "main", "Latency" },
         { "system", "Textures", nullptr, [](RenderMenuContext& c) { return c.state.swapchainApi != Vulkan; } },
@@ -10346,6 +11259,10 @@ void KeyUp(UINT vKey)
     inputFps = vKey == Config::Instance()->FpsShortcutKey.value_or_default();
     inputFG = vKey == Config::Instance()->FGShortcutKey.value_or_default();
     inputFpsCycle = vKey == Config::Instance()->FpsCycleShortcutKey.value_or_default();
+#ifdef MLDN_CAPTURE
+    inputRRSwitch = Config::Instance()->RRDeveloperTools.value_or_default() &&
+                    vKey == (UINT) Config::Instance()->RRSwitchKey.value_or_default();
+#endif
 }
 
 bool MenuCommon::RenderMenu()
