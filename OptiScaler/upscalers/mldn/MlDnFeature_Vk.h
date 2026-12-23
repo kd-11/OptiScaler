@@ -65,6 +65,9 @@ class MlDnFeatureVk : public MlDnFeature, public IFeature_Vk
   protected:
     bool PrepareDlss(void* commandList) override;
     std::optional<float> HostSharpness() override;
+#ifdef MLDN_CAPTURE
+    void CaptureOutputInfo(MlDnCapture::OutputInfo& info) override { FillCaptureInfo(info); }
+#endif
 
     bool InitInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
     bool EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;

@@ -6,6 +6,7 @@
 #include <shaders/output_scaling/OS_Vk.h>
 #include <shaders/magnifier/Magnifier_Vk.h>
 #include <gpu_time/GpuTime_Vk.h>
+#include <mldn/MlDnCapture.h>
 
 class IFeature_Vk : public virtual IFeature
 {
@@ -42,6 +43,11 @@ class IFeature_Vk : public virtual IFeature
     // A feature that routes its own sharpening: the RCAS strength this frame (0 = no RCAS), in place of the
     // Sharpness settings. nullopt = the Sharpness settings apply as for any upscaler
     virtual std::optional<float> HostSharpness() { return std::nullopt; }
+
+#ifdef MLDN_CAPTURE
+    // Capture builds: what produced this frame's output, beyond OptiScaler's own passes
+    virtual void CaptureOutputInfo(MlDnCapture::OutputInfo& info) {}
+#endif
 
   public:
     virtual bool Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice, VkCommandBuffer InCmdBuffer,

@@ -10,6 +10,7 @@
 #include <Config.h>
 #include <Util.h>
 #include <NVNGX_Parameter.h>
+#include "nvsdk_ngx_vk.h"
 
 #include <detours/detours.h>
 #include <json.hpp>
@@ -198,6 +199,13 @@ struct Texture
     std::string aliasOf; // the same resource was already captured under this name
     ComPtr<ID3D12Resource> readback;
     std::vector<uint8_t> bytes; // tightly packed rows, filled once the GPU copy is proven complete
+
+    // Vulkan: the image (identity only), its own format, and the host-readable buffer its copy lands in
+    VkImage vkImage = VK_NULL_HANDLE;
+    VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+    VkBuffer vkBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory vkMemory = VK_NULL_HANDLE;
+    bool vkCoherent = false;
 };
 
 struct Job
@@ -211,8 +219,13 @@ struct Job
     Json scalars = Json::object();
     Json matrices = Json::object();
     std::vector<Texture> textures;
-    std::shared_ptr<CommandListFence::Ticket> ticket;
-    ID3D12GraphicsCommandList* list = nullptr; // identity only: OnOutput must record into the same list
+    std::shared_ptr<CommandListFence::Ticket> ticket; // D3D12
+    const void* list = nullptr; // identity only: OnOutput must record into the same command list / buffer
+    // Vulkan: the job is done once the game's command buffer has set vkEvent (recorded by Finalize after the copies)
+    VkDevice vkDevice = VK_NULL_HANDLE;
+    VkPhysicalDevice vkPhysicalDevice = VK_NULL_HANDLE;
+    VkCommandBuffer vkCommandBuffer = VK_NULL_HANDLE;
+    VkEvent vkEvent = VK_NULL_HANDLE;
     uint64_t armedAtEvaluation = 0;
     uint64_t bytes = 0;
     Json host; // OptiScaler's passes after the backend (meta.json "host")
@@ -243,6 +256,17 @@ struct Capture
     // [MLDN] AutoBurst: a burst every AutoBurstSeconds while on.
     std::chrono::steady_clock::time_point lastAutoBurst {};
     std::filesystem::path sessionDir;
+    bool vkArmedLogged = false;
+
+    // Vulkan objects a command buffer may still reference: destroyed once they are surely done with
+    struct VkGrave
+    {
+        VkDevice device = VK_NULL_HANDLE;
+        VkEvent event = VK_NULL_HANDLE;
+        std::vector<std::pair<VkBuffer, VkDeviceMemory>> buffers;
+        std::chrono::steady_clock::time_point at {};
+    };
+    std::vector<VkGrave> vkGraves;
 
     // Writer thread.
     std::mutex queueMutex;
@@ -658,11 +682,14 @@ void WriteJob(Capture& capture, const Job& job)
         entry["resource_flags"] = static_cast<uint32_t>(t.desc.Flags);
         entry["resource_width"] = t.desc.Width;
         entry["resource_height"] = t.desc.Height;
+        if (t.vkFormat != VK_FORMAT_UNDEFINED)
+            entry["vk_format"] = static_cast<int>(t.vkFormat); // "format": the DXGI format with its texel layout
         textures[t.name] = entry;
     }
 
     Json meta;
     meta["version"] = 1;
+    meta["api"] = job.vkDevice != VK_NULL_HANDLE ? "vulkan" : "d3d12";
     meta["kind"] = KindName(job.kind);
     meta["sequence"] = job.sequence;
     if (job.kind == Kind::Burst)
@@ -751,11 +778,133 @@ uint64_t QueuedBytes(Capture& capture)
 // ---------------------------------------------------------------------------------------------
 // Render thread: completion, hotkeys, recording.
 
+// Vulkan objects of a job that leaves: buffers whose copies are proven done go at once, the rest (the event, which the
+// game's command buffer still holds, and the buffers of a job never proven done) after a while
+constexpr auto kVkGraveDelay = std::chrono::seconds(5);
+
+void BuryVk(Capture& capture, Job& job, bool copiesDone)
+{
+    if (job.vkDevice == VK_NULL_HANDLE)
+        return;
+
+    Capture::VkGrave grave;
+    grave.device = job.vkDevice;
+    grave.event = job.vkEvent;
+    grave.at = std::chrono::steady_clock::now();
+
+    for (auto& t : job.textures)
+    {
+        if (t.vkBuffer == VK_NULL_HANDLE)
+            continue;
+
+        if (copiesDone)
+        {
+            vkDestroyBuffer(job.vkDevice, t.vkBuffer, nullptr);
+            vkFreeMemory(job.vkDevice, t.vkMemory, nullptr);
+        }
+        else
+        {
+            grave.buffers.emplace_back(t.vkBuffer, t.vkMemory);
+        }
+
+        t.vkBuffer = VK_NULL_HANDLE;
+        t.vkMemory = VK_NULL_HANDLE;
+    }
+
+    job.vkEvent = VK_NULL_HANDLE;
+    capture.vkGraves.push_back(std::move(grave));
+}
+
+void CollectVkGraves(Capture& capture)
+{
+    const auto now = std::chrono::steady_clock::now();
+
+    std::erase_if(capture.vkGraves,
+                  [&](Capture::VkGrave& grave)
+                  {
+                      if (now - grave.at < kVkGraveDelay)
+                          return false;
+
+                      for (auto& [buffer, memory] : grave.buffers)
+                      {
+                          vkDestroyBuffer(grave.device, buffer, nullptr);
+                          vkFreeMemory(grave.device, memory, nullptr);
+                      }
+
+                      if (grave.event != VK_NULL_HANDLE)
+                          vkDestroyEvent(grave.device, grave.event, nullptr);
+
+                      return true;
+                  });
+}
+
+// A Vulkan job's copies, once its event is set: true when the job is done (written or dropped)
+bool HarvestVk(Capture& capture, Job& job, uint64_t evaluation, std::unique_ptr<Job>& owner)
+{
+    const VkResult status = vkGetEventStatus(job.vkDevice, job.vkEvent);
+
+    if (status == VK_EVENT_SET)
+    {
+        for (auto& t : job.textures)
+        {
+            if (t.vkMemory == VK_NULL_HANDLE)
+                continue;
+
+            void* mapped = nullptr;
+
+            if (vkMapMemory(job.vkDevice, t.vkMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped)
+            {
+                t.bytes.clear();
+                continue;
+            }
+
+            if (!t.vkCoherent)
+            {
+                VkMappedMemoryRange range { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+                range.memory = t.vkMemory;
+                range.size = VK_WHOLE_SIZE;
+                vkInvalidateMappedMemoryRanges(job.vkDevice, 1, &range);
+            }
+
+            std::memcpy(t.bytes.data(), mapped, t.bytes.size()); // rows are tightly packed in the buffer too
+            vkUnmapMemory(job.vkDevice, t.vkMemory);
+        }
+
+        BuryVk(capture, job, true);
+        Enqueue(capture, std::move(owner));
+        return true;
+    }
+
+    if (status != VK_EVENT_RESET || evaluation - job.armedAtEvaluation > kAbandonAfterEvaluations)
+    {
+        BuryVk(capture, job, false);
+        capture.failed++;
+        LOG_WARN("[MLDN] {} {} dropped: its command buffer was {}", KindName(job.kind), job.sequence,
+                 status != VK_EVENT_RESET ? "lost" : "never submitted");
+        return true;
+    }
+
+    return false;
+}
+
 void Harvest(Capture& capture, uint64_t evaluation)
 {
+    CollectVkGraves(capture);
+
     for (auto it = capture.pending.begin(); it != capture.pending.end();)
     {
         Job& job = **it;
+
+        if (job.vkDevice != VK_NULL_HANDLE)
+        {
+            if (HarvestVk(capture, job, evaluation, *it))
+                it = capture.pending.erase(it);
+            else
+                ++it;
+
+            continue;
+        }
+
         const bool copied = CommandListFence::WithCompletedSnapshot(job.ticket, [&](const CommandListFence::Snapshot&) {
             for (auto& t : job.textures)
             {
@@ -949,12 +1098,20 @@ std::unique_ptr<Job> Record(Capture& capture, Kind kind, ID3D12Device* device, I
     return job; // still open: EndEvaluate marks the ticket recorded
 }
 
-// All of the open job's copies are in its command list: from here its ticket may be submitted.
+void RecordCompletionVk(Job& job);
+
+// All of the open job's copies are in its command list: from here its ticket may be submitted (Vulkan: the event
+// that proves them done is recorded after them).
 void Finalize(Capture& capture)
 {
     if (!capture.open)
         return;
-    capture.open->ticket->Recorded();
+
+    if (capture.open->vkDevice != VK_NULL_HANDLE)
+        RecordCompletionVk(*capture.open);
+    else
+        capture.open->ticket->Recorded();
+
     capture.pending.push_back(std::move(capture.open));
 }
 
@@ -1010,6 +1167,372 @@ bool AddOutput(Job& job, ID3D12Device* device, ID3D12GraphicsCommandList* list, 
     }
     job.textures.push_back(std::move(t));
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vulkan recording: the same textures, copied with vkCmdCopyImageToBuffer into host-readable buffers.
+
+struct VkTexelFormat
+{
+    VkFormat vk;
+    DXGI_FORMAT dxgi; // the DXGI format with the same texel layout, what the offline readers decode
+    uint32_t bytes;   // per texel, of the copied aspect
+    bool depth = false;
+    bool stencil = false;
+};
+
+constexpr VkTexelFormat kVkFormats[] = {
+    { VK_FORMAT_R32G32B32A32_SFLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, 16 },
+    { VK_FORMAT_R32G32B32_SFLOAT, DXGI_FORMAT_R32G32B32_FLOAT, 12 },
+    { VK_FORMAT_R16G16B16A16_SFLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 8 },
+    { VK_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, 8 },
+    { VK_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_SNORM, 8 },
+    { VK_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_UINT, 8 },
+    { VK_FORMAT_R32G32_SFLOAT, DXGI_FORMAT_R32G32_FLOAT, 8 },
+    { VK_FORMAT_A2B10G10R10_UNORM_PACK32, DXGI_FORMAT_R10G10B10A2_UNORM, 4 }, // red in the low bits, as DXGI's
+    { VK_FORMAT_A2B10G10R10_UINT_PACK32, DXGI_FORMAT_R10G10B10A2_UINT, 4 },
+    { VK_FORMAT_B10G11R11_UFLOAT_PACK32, DXGI_FORMAT_R11G11B10_FLOAT, 4 },
+    { VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 4 },
+    { VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4 },
+    { VK_FORMAT_R8G8B8A8_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4 },
+    { VK_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SNORM, 4 },
+    { VK_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT, 4 },
+    { VK_FORMAT_A8B8G8R8_UNORM_PACK32, DXGI_FORMAT_R8G8B8A8_UNORM, 4 },
+    { VK_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, 4 },
+    { VK_FORMAT_B8G8R8A8_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4 },
+    { VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, 4 },
+    { VK_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UNORM, 4 },
+    { VK_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_SNORM, 4 },
+    { VK_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_UINT, 4 },
+    { VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, 4 },
+    { VK_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, 4 },
+    { VK_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, 2 },
+    { VK_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_UINT, 2 },
+    { VK_FORMAT_R16_SFLOAT, DXGI_FORMAT_R16_FLOAT, 2 },
+    { VK_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM, 2 },
+    { VK_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT, 2 },
+    { VK_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, 1 },
+    { VK_FORMAT_R8_UINT, DXGI_FORMAT_R8_UINT, 1 },
+    // Depth: the depth aspect alone (D24: depth in the low 24 bits of each 32-bit word)
+    { VK_FORMAT_D32_SFLOAT, DXGI_FORMAT_D32_FLOAT, 4, true },
+    { VK_FORMAT_D32_SFLOAT_S8_UINT, DXGI_FORMAT_R32_FLOAT, 4, true, true },
+    { VK_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, 4, true, true },
+    { VK_FORMAT_X8_D24_UNORM_PACK32, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 4, true },
+    { VK_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM, 2, true },
+};
+
+const VkTexelFormat* FindVkFormat(VkFormat format)
+{
+    for (const auto& f : kVkFormats)
+        if (f.vk == format)
+            return &f;
+
+    return nullptr;
+}
+
+const NVSDK_NGX_Resource_VK* VkResource(const NVSDK_NGX_Parameter& params, const char* key)
+{
+    NVSDK_NGX_Resource_VK* resource = nullptr;
+
+    if (params.Get(key, (void**) &resource) != NVSDK_NGX_Result_Success || resource == nullptr ||
+        resource->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW || resource->Resource.ImageViewInfo.Image == nullptr)
+        return nullptr;
+
+    return resource;
+}
+
+// The texture's description, as WriteJob and the statistics read it (D3D12 terms)
+bool DescribeVk(Texture& t, VkImage image, VkFormat format, uint32_t width, uint32_t height)
+{
+    const auto* texel = FindVkFormat(format);
+
+    if (texel == nullptr || width == 0 || height == 0)
+        return false;
+
+    t.vkImage = image;
+    t.vkFormat = format;
+    t.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    t.desc.Format = texel->dxgi;
+    t.desc.Width = width;
+    t.desc.Height = height;
+    t.desc.DepthOrArraySize = 1;
+    t.desc.MipLevels = 1;
+    t.desc.SampleDesc.Count = 1;
+    t.footprint.Footprint.Format = texel->dxgi;
+    t.footprint.Footprint.Width = width;
+    t.footprint.Footprint.Height = height;
+    t.footprint.Footprint.Depth = 1;
+    t.footprint.Footprint.RowPitch = width * texel->bytes;
+    t.rows = height;
+    t.rowBytes = static_cast<UINT64>(width) * texel->bytes;
+    t.totalBytes = t.rowBytes * height;
+    return true;
+}
+
+// A host-readable buffer for the texture's copy, cached memory when there is some
+bool CreateReadbackVk(VkDevice device, VkPhysicalDevice physicalDevice, Texture& t)
+{
+    VkBufferCreateInfo info { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    info.size = t.totalBytes;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (vkCreateBuffer(device, &info, nullptr, &t.vkBuffer) != VK_SUCCESS)
+    {
+        t.vkBuffer = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkMemoryRequirements requirements {};
+    vkGetBufferMemoryRequirements(device, t.vkBuffer, &requirements);
+
+    VkPhysicalDeviceMemoryProperties memory {};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+
+    uint32_t type = UINT32_MAX;
+
+    for (const auto wanted : { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT })
+    {
+        for (uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; i++)
+        {
+            if ((requirements.memoryTypeBits & (1u << i)) != 0 &&
+                (memory.memoryTypes[i].propertyFlags & wanted) == static_cast<VkMemoryPropertyFlags>(wanted))
+                type = i;
+        }
+    }
+
+    VkMemoryAllocateInfo allocate { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex = type;
+
+    if (type == UINT32_MAX || vkAllocateMemory(device, &allocate, nullptr, &t.vkMemory) != VK_SUCCESS ||
+        vkBindBufferMemory(device, t.vkBuffer, t.vkMemory, 0) != VK_SUCCESS)
+    {
+        if (t.vkMemory != VK_NULL_HANDLE)
+            vkFreeMemory(device, t.vkMemory, nullptr);
+
+        vkDestroyBuffer(device, t.vkBuffer, nullptr);
+        t.vkBuffer = VK_NULL_HANDLE;
+        t.vkMemory = VK_NULL_HANDLE;
+        return false;
+    }
+
+    t.vkCoherent = (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    t.bytes.resize(static_cast<size_t>(t.totalBytes));
+    return true;
+}
+
+// Layout transitions take every aspect of a depth / stencil image, the copy only its depth
+VkImageSubresourceRange TransitionRange(const VkTexelFormat& texel, VkImageSubresourceRange range)
+{
+    range.aspectMask = texel.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (texel.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)
+                                   : VK_IMAGE_ASPECT_COLOR_BIT;
+    return range;
+}
+
+VkBufferImageCopy CopyRegion(const VkTexelFormat& texel, const VkImageSubresourceRange& range, uint32_t width,
+                             uint32_t height)
+{
+    VkBufferImageCopy region {};
+    region.imageSubresource.aspectMask = texel.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = range.baseMipLevel;
+    region.imageSubresource.baseArrayLayer = range.baseArrayLayer;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent = { width, height, 1 };
+    return region;
+}
+
+VkImageMemoryBarrier ImageBarrier(VkImage image, const VkImageSubresourceRange& range, VkAccessFlags srcAccess,
+                                  VkAccessFlags dstAccess, VkImageLayout from, VkImageLayout to)
+{
+    VkImageMemoryBarrier barrier { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstAccessMask = dstAccess;
+    barrier.oldLayout = from;
+    barrier.newLayout = to;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = range;
+    return barrier;
+}
+
+void ReleaseTexturesVk(VkDevice device, Job& job)
+{
+    for (auto& t : job.textures)
+    {
+        if (t.vkBuffer != VK_NULL_HANDLE)
+            vkDestroyBuffer(device, t.vkBuffer, nullptr);
+
+        if (t.vkMemory != VK_NULL_HANDLE)
+            vkFreeMemory(device, t.vkMemory, nullptr);
+
+        t.vkBuffer = VK_NULL_HANDLE;
+        t.vkMemory = VK_NULL_HANDLE;
+    }
+}
+
+std::unique_ptr<Job> RecordVk(Kind kind, VkDevice device, VkPhysicalDevice physicalDevice, VkCommandBuffer cmd,
+                              const NVSDK_NGX_Parameter& params, const MlDnCapture::EvalInfo& info)
+{
+    auto job = std::make_unique<Job>();
+    job->kind = kind;
+    job->info = info;
+    job->backend = info.backend ? info.backend : "";
+    job->armedAtEvaluation = info.evaluation;
+    ReadScalars(params, *job);
+
+    struct Copy
+    {
+        size_t texture;
+        const VkTexelFormat* texel;
+        VkImageSubresourceRange range;
+    };
+
+    std::vector<Copy> copies;
+    std::vector<VkImageMemoryBarrier> toCopy, back;
+
+    for (const auto& input : kInputs)
+    {
+        if (kind == Kind::Stats && !input.stats)
+            continue;
+
+        const auto* resource = VkResource(params, input.key);
+
+        if (resource == nullptr)
+            continue;
+
+        const auto& view = resource->Resource.ImageViewInfo;
+        Texture t;
+        t.name = input.name;
+        t.vkImage = view.Image;
+
+        const auto same = std::find_if(job->textures.begin(), job->textures.end(), [&](const Texture& other) {
+            return other.vkImage == view.Image && other.aliasOf.empty();
+        });
+
+        if (same != job->textures.end())
+        {
+            t.aliasOf = same->name;
+            job->textures.push_back(std::move(t));
+            continue;
+        }
+
+        if (!DescribeVk(t, view.Image, view.Format, view.Width, view.Height))
+        {
+            static bool warned[std::size(kInputs)] = {};
+            const size_t idx = static_cast<size_t>(&input - kInputs);
+
+            if (idx < std::size(kInputs) && !warned[idx])
+            {
+                warned[idx] = true;
+                LOG_WARN("[MLDN] capture: {} not captured (VkFormat {}, {}x{})", input.name, int(view.Format),
+                         view.Width, view.Height);
+            }
+
+            continue;
+        }
+
+        if (!CreateReadbackVk(device, physicalDevice, t))
+        {
+            LOG_WARN("[MLDN] readback allocation failed for {} ({} bytes)", t.name, t.totalBytes);
+            continue;
+        }
+
+        job->bytes += t.bytes.size();
+
+        const auto* texel = FindVkFormat(view.Format);
+        const auto range = TransitionRange(*texel, view.SubresourceRange);
+        toCopy.push_back(ImageBarrier(view.Image, range, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        back.push_back(ImageBarrier(view.Image, range, 0, VK_ACCESS_SHADER_READ_BIT,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        copies.push_back({ job->textures.size(), texel, view.SubresourceRange });
+        job->textures.push_back(std::move(t));
+    }
+
+    if (copies.empty())
+    {
+        ReleaseTexturesVk(device, *job);
+        return nullptr;
+    }
+
+    VkEventCreateInfo eventInfo { VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+
+    if (vkCreateEvent(device, &eventInfo, nullptr, &job->vkEvent) != VK_SUCCESS)
+    {
+        LOG_DEBUG("[MLDN] capture skipped this frame: no event");
+        ReleaseTexturesVk(device, *job);
+        return nullptr;
+    }
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, static_cast<uint32_t>(toCopy.size()), toCopy.data());
+
+    for (const auto& copy : copies)
+    {
+        const auto& t = job->textures[copy.texture];
+        const auto region = CopyRegion(*copy.texel, copy.range, static_cast<uint32_t>(t.desc.Width), t.desc.Height);
+        vkCmdCopyImageToBuffer(cmd, t.vkImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.vkBuffer, 1, &region);
+    }
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, static_cast<uint32_t>(back.size()), back.data());
+
+    job->vkDevice = device;
+    job->vkPhysicalDevice = physicalDevice;
+    job->vkCommandBuffer = cmd;
+    job->list = cmd;
+    return job; // still open: EndEvaluate records the event
+}
+
+bool AddOutputVk(Job& job, VkCommandBuffer cmd, VkImage image, VkFormat format, uint32_t width, uint32_t height,
+                 const VkImageSubresourceRange& subresources, VkImageLayout layout)
+{
+    Texture t;
+    t.name = "output";
+
+    if (!DescribeVk(t, image, format, width, height) ||
+        !CreateReadbackVk(job.vkDevice, job.vkPhysicalDevice, t))
+        return false;
+
+    job.bytes += t.bytes.size();
+
+    const auto* texel = FindVkFormat(format);
+    const auto range = TransitionRange(*texel, subresources);
+
+    // GENERAL is copyable as it is: the barrier only orders the copy after the passes that wrote the output
+    const VkImageLayout copyLayout =
+        layout == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const auto before = ImageBarrier(image, range, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, layout,
+                                     copyLayout);
+    const auto after =
+        ImageBarrier(image, range, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, copyLayout, layout);
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &before);
+
+    const auto region = CopyRegion(*texel, subresources, width, height);
+    vkCmdCopyImageToBuffer(cmd, image, copyLayout, t.vkBuffer, 1, &region);
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &after);
+
+    job.textures.push_back(std::move(t));
+    return true;
+}
+
+// Every copy of the job is in the command buffer: they are made visible to the host, then the event is set
+void RecordCompletionVk(Job& job)
+{
+    VkMemoryBarrier toHost { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(job.vkCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &toHost, 0, nullptr, 0, nullptr);
+    vkCmdSetEvent(job.vkCommandBuffer, job.vkEvent, VK_PIPELINE_STAGE_TRANSFER_BIT);
 }
 // ---------------------------------------------------------------------------------------------
 // Submission hooks: a ticket follows its command list to the queue (ExecuteCommandLists) and learns when the game is
@@ -1120,26 +1643,18 @@ void StartBurst(Capture& capture, const char* what)
     capture.burstSequence = ++capture.sequence;
     LOG_INFO("[MLDN] {} {} started ({} frames)", what, capture.burstSequence, capture.burstLength);
 }
-} // namespace
 
-namespace MlDnCapture
+// What this evaluation records, for both APIs: a burst frame, a snapshot, statistics or nothing. ready() says the API
+// can capture (D3D12: its hooks are in), record(kind) makes the job. Under the capture lock
+template <typename ReadyFn, typename RecordFn>
+void Schedule(Capture& capture, const MlDnCapture::EvalInfo& info, ReadyFn&& ready, RecordFn&& record)
 {
-void OnEvaluate(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const NVSDK_NGX_Parameter& parameters,
-                const EvalInfo& info) noexcept
-{
-    try
+    auto& cfg = *Config::Instance();
+
+    Finalize(capture); // an evaluation that never reached EndEvaluate (exception path)
+    Harvest(capture, info.evaluation);
+
     {
-        auto& cfg = *Config::Instance();
-
-        if (!cfg.RRDeveloperTools.value_or_default() || !device || !commandList)
-            return;
-
-        auto& capture = Get();
-        std::scoped_lock lock(capture.mutex);
-
-        Finalize(capture); // an evaluation that never reached EndEvaluate (exception path)
-        Harvest(capture, info.evaluation);
-
         const auto now = std::chrono::steady_clock::now();
         const bool keyBurst = KeyEdge(cfg.MLDNBurstKey.value_or_default(), capture.burstKeyDown);
         const bool menuBurst = capture.burstScheduled && now >= capture.burstAt;
@@ -1181,9 +1696,8 @@ void OnEvaluate(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, co
 
         std::unique_ptr<Job> job;
 
-        if (EnsureHooks(capture, device) && capture.pending.size() + 1 < kMaxPendingJobs &&
-            QueuedBytes(capture) < kMaxQueuedBytes)
-            job = Record(capture, *kind, device, commandList, parameters, info);
+        if (ready() && capture.pending.size() + 1 < kMaxPendingJobs && QueuedBytes(capture) < kMaxQueuedBytes)
+            job = record(*kind);
 
         // The session folder is fixed here, under the lock: the writer thread and the menu only read it
         if (job && *kind != Kind::Stats)
@@ -1222,6 +1736,84 @@ void OnEvaluate(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, co
 
         if (job)
             capture.open = std::move(job);
+    }
+}
+
+// What made the output: OptiScaler's passes, and for MLDN the model, the upscaler and every setting
+void DescribeOutput(Job& job, const MlDnCapture::OutputInfo& info)
+{
+    job.host = Json { { "rcas", info.rcas },
+                      { "rcas_sharpness", info.rcasSharpness },
+                      { "output_scaling", info.outputScaling } };
+
+    if (info.model.empty())
+        return;
+
+    Json settings = Json::object();
+
+    for (const auto& [key, value] : info.settings)
+        settings[key] = value;
+
+    job.mldn =
+        Json { { "model", info.model }, { "build", info.build }, { "upscaler", info.upscaler }, { "settings", settings } };
+}
+} // namespace
+
+namespace MlDnCapture
+{
+void OnEvaluate(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const NVSDK_NGX_Parameter& parameters,
+                const EvalInfo& info) noexcept
+{
+    try
+    {
+        if (!Config::Instance()->RRDeveloperTools.value_or_default() || !device || !commandList)
+            return;
+
+        auto& capture = Get();
+        std::scoped_lock lock(capture.mutex);
+
+        Schedule(
+            capture, info, [&] { return EnsureHooks(capture, device); },
+            [&](Kind kind) { return Record(capture, kind, device, commandList, parameters, info); });
+    }
+    catch (const std::exception& error)
+    {
+        LOG_ERROR("[MLDN] capture: {}", error.what());
+    }
+    catch (...)
+    {
+        LOG_ERROR("[MLDN] capture: unknown exception");
+    }
+}
+
+void OnEvaluateVk(VkDevice device, VkPhysicalDevice physicalDevice, VkCommandBuffer commandBuffer,
+                  const NVSDK_NGX_Parameter& parameters, const EvalInfo& info) noexcept
+{
+    try
+    {
+        if (!Config::Instance()->RRDeveloperTools.value_or_default() || device == VK_NULL_HANDLE ||
+            physicalDevice == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE)
+            return;
+
+        auto& capture = Get();
+        std::scoped_lock lock(capture.mutex);
+
+        // Vulkan needs no hooks: the event recorded after the copies proves them done
+        const auto ready = [&]
+        {
+            if (!capture.vkArmedLogged)
+            {
+                capture.vkArmedLogged = true;
+                LOG_INFO("[MLDN] capture armed (Vulkan): bursts of {} frames, output {}",
+                         Config::Instance()->MLDNBurstFrames.value_or_default(),
+                         wstring_to_string(CaptureRoot().wstring()));
+            }
+
+            return true;
+        };
+
+        Schedule(capture, info, ready,
+                 [&](Kind kind) { return RecordVk(kind, device, physicalDevice, commandBuffer, parameters, info); });
     }
     catch (const std::exception& error)
     {
@@ -1266,23 +1858,55 @@ void OnOutput(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, ID3D
         if (!AddOutput(job, device, commandList, output, state))
             LOG_WARN("[MLDN] output not captured for {} {}", KindName(job.kind), job.sequence);
 
-        // What made the output: OptiScaler's passes, and for MLDN the model, the upscaler and every setting
-        job.host = Json { { "rcas", info.rcas },
-                          { "rcas_sharpness", info.rcasSharpness },
-                          { "output_scaling", info.outputScaling } };
+        DescribeOutput(job, info);
+    }
+    catch (const std::exception& error)
+    {
+        LOG_ERROR("[MLDN] output capture: {}", error.what());
+    }
+    catch (...)
+    {
+        LOG_ERROR("[MLDN] output capture: unknown exception");
+    }
+}
 
-        if (!info.model.empty())
-        {
-            Json settings = Json::object();
+bool RecordingVk(VkCommandBuffer commandBuffer) noexcept
+{
+    try
+    {
+        auto& capture = Get();
+        std::scoped_lock lock(capture.mutex);
+        return capture.open && capture.open->kind != Kind::Stats && capture.open->vkDevice != VK_NULL_HANDLE &&
+               capture.open->list == commandBuffer;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 
-            for (const auto& [key, value] : info.settings)
-                settings[key] = value;
+void OnOutputVk(VkCommandBuffer commandBuffer, VkImage output, VkFormat format, uint32_t width, uint32_t height,
+                const VkImageSubresourceRange& range, VkImageLayout layout, const OutputInfo& info) noexcept
+{
+    try
+    {
+        if (commandBuffer == VK_NULL_HANDLE || output == VK_NULL_HANDLE)
+            return;
 
-            job.mldn = Json { { "model", info.model },
-                              { "build", info.build },
-                              { "upscaler", info.upscaler },
-                              { "settings", settings } };
-        }
+        auto& capture = Get();
+        std::scoped_lock lock(capture.mutex);
+
+        if (!capture.open || capture.open->kind == Kind::Stats || capture.open->vkDevice == VK_NULL_HANDLE ||
+            capture.open->list != commandBuffer)
+            return;
+
+        auto& job = *capture.open;
+
+        if (!AddOutputVk(job, commandBuffer, output, format, width, height, range, layout))
+            LOG_WARN("[MLDN] output not captured for {} {} (VkFormat {})", KindName(job.kind), job.sequence,
+                     int(format));
+
+        DescribeOutput(job, info);
     }
     catch (const std::exception& error)
     {

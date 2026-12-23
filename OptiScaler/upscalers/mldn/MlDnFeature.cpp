@@ -86,6 +86,43 @@ static const MlDnFeature::InputKey inputKeys[] = {
 
 std::span<const MlDnFeature::InputKey> MlDnFeature::InputKeys() { return inputKeys; }
 
+#ifdef MLDN_CAPTURE
+void MlDnFeature::FillCaptureInfo(MlDnCapture::OutputInfo& info)
+{
+    {
+        std::scoped_lock lock(_statusMutex);
+        info.model = _status.model;
+    }
+
+    info.build = _build;
+    info.upscaler = _ranName;
+
+    const auto* sdk = MlDnSdk::Api();
+    std::vector<MlDnSettingInfo> settings;
+    uint32_t count = 0;
+
+    if (sdk == nullptr || sdk->EnumerateSettings(_context, &count, nullptr) < MLDN_SUCCESS || count == 0)
+        return;
+
+    settings.resize(count);
+
+    for (auto& setting : settings)
+    {
+        setting.sType = MLDN_STYPE_SETTING_INFO;
+        setting.size = sizeof(setting);
+    }
+
+    if (sdk->EnumerateSettings(_context, &count, settings.data()) < MLDN_SUCCESS)
+        return;
+
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (settings[i].key != nullptr)
+            info.settings.emplace_back(settings[i].key, settings[i].value);
+    }
+}
+#endif
+
 // Float first: OptiScaler's own table converts any stored number to the type asked for, asking for an integer first
 // would truncate floats (jitter, MV scale)
 bool MlDnFeature::Number(const NVSDK_NGX_Parameter* p, const char* key, float& out)

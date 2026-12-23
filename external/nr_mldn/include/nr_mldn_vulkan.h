@@ -130,8 +130,9 @@ MLDN_STATIC_ASSERT(offsetof(MlDnVkProfiler, capacity) == 24, MlDnVkProfiler_capa
 #endif
 
 // Before the game creates its VkDevice: the API version, device extensions and features to enable, FSR's included
-// (FidelityFX picks its shaders by what the GPU supports: subgroup size control, and 16-bit arithmetic where the GPU
-// has it). The feature chain is instance-owned and valid until the next call. (since 0.0.1)
+// (FidelityFX picks its shaders by what the GPU supports: subgroup size control, 16-bit arithmetic, and FSR 4's 8-bit
+// integer dot products, compute derivatives and partially bound descriptors, each where the GPU has it). The feature
+// chain is instance-owned and valid until the next call. (since 0.0.1)
 typedef MlDnResult(MLDN_CALL* PFN_mldnVkGetDeviceRequirements)(MlDnInstance instance, VkPhysicalDevice physicalDevice, MlDnVkDeviceRequirements* requirements);
 
 #ifndef MLDN_NO_PROTOTYPES

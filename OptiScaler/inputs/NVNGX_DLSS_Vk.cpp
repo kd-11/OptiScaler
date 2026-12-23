@@ -1059,6 +1059,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
 
     auto upscaleResult = deviceContext->Evaluate(InCmdList, InParameters);
 
+#ifdef MLDN_CAPTURE
+    // Capture builds: the frame's copies (inputs, output) are all recorded now
+    MlDnCapture::EndEvaluate();
+#endif
+
     if (upscaleResult)
         UpscalerInputsVk::UpscaleEnd(InCmdList, output);
     else

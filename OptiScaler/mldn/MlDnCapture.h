@@ -28,11 +28,16 @@
 // Snapshots and bursts also carry the evaluation's finished output (after the backend and OptiScaler's passes).
 //
 // Dumps go to <CaptureDir>\<exe>_<date>_<time>\<kind>_<sequence>\: one <name>.bin per input (rows tightly packed,
-// native texel format, whole subresource 0, subrects applied offline) and meta.json. GPU completion is proven with
-// CommandListFence tickets armed on the game's command list (the ExecuteCommandLists / Reset hooks go in with the
-// first capture), never guessed.
+// native texel format, whole subresource 0, subrects applied offline) and meta.json. GPU completion is proven, never
+// guessed: on D3D12 with CommandListFence tickets armed on the game's command list (the ExecuteCommandLists / Reset
+// hooks go in with the first capture), on Vulkan with an event the game's command buffer sets after the copies.
+//
+// Vulkan: the same files. The texture's VkFormat is mapped to the DXGI format with the same texel layout ("format",
+// "resource_format"), "vk_format" keeps the original; depth is its depth aspect alone. Inputs are copied out of
+// SHADER_READ_ONLY_OPTIMAL and the output out of GENERAL, the layouts NGX takes them in.
 #ifdef MLDN_CAPTURE
 #include <d3d12.h>
+#include <vulkan/vulkan.h>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -80,8 +85,16 @@ bool Recording(ID3D12GraphicsCommandList* commandList) noexcept;
 void OnOutput(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, ID3D12Resource* output,
               D3D12_RESOURCE_STATES state, const OutputInfo& info) noexcept;
 
-// Closes the open job: its copies are all recorded, so its fence ticket may be submitted. Must run before the game
-// submits the command list (the end of the NGX evaluate call)
+// Vulkan: the same three steps on the game's command buffer, inputs in SHADER_READ_ONLY_OPTIMAL, the output in
+// `layout`. EndEvaluate closes the job (it records the event the job waits for)
+void OnEvaluateVk(VkDevice device, VkPhysicalDevice physicalDevice, VkCommandBuffer commandBuffer,
+                  const NVSDK_NGX_Parameter& parameters, const EvalInfo& info) noexcept;
+bool RecordingVk(VkCommandBuffer commandBuffer) noexcept;
+void OnOutputVk(VkCommandBuffer commandBuffer, VkImage output, VkFormat format, uint32_t width, uint32_t height,
+                const VkImageSubresourceRange& range, VkImageLayout layout, const OutputInfo& info) noexcept;
+
+// Closes the open job: its copies are all recorded, so its fence ticket may be submitted (Vulkan: its event is
+// recorded). Must run before the game submits the command list (the end of the NGX evaluate call)
 void EndEvaluate() noexcept;
 
 // One line for the menu: frames written, skipped, queued, a burst pending or running

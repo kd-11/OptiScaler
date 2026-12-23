@@ -258,6 +258,19 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDriverDeviceProcAddr(VkDevice device
     return functions.getDeviceProcAddr != nullptr ? functions.getDeviceProcAddr(device, name) : nullptr;
 }
 
+// AMD's own driver takes the 16 bit float images as they are, the rewrite is for drivers that don't (RADV)
+bool NeedsShaderRewrite(VkPhysicalDevice physicalDevice)
+{
+    VkPhysicalDeviceDriverProperties driver { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+    VkPhysicalDeviceProperties2 properties { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
+    vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
+
+    const bool rewrite = driver.driverID != VK_DRIVER_ID_AMD_PROPRIETARY;
+    LOG_INFO("Driver {} ({}), FSR 4 shaders {}", driver.driverName, (int) driver.driverID,
+             rewrite ? "rewritten to 32 bit float images" : "used as they are");
+    return rewrite;
+}
+
 ffxReturnCode_t CreateWithDriverShaders(PfnFfxCreateContext original, ffxContext* context,
                                         ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* allocator)
 {
@@ -267,6 +280,9 @@ ffxReturnCode_t CreateWithDriverShaders(PfnFfxCreateContext original, ffxContext
             continue;
 
         auto backend = reinterpret_cast<ffxCreateBackendVKDesc*>(header);
+        if (backend->vkPhysicalDevice != VK_NULL_HANDLE && !NeedsShaderRewrite(backend->vkPhysicalDevice))
+            break;
+
         const auto gdpa = backend->vkDeviceProcAddr;
         if (gdpa == nullptr)
             break;

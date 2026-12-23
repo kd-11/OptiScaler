@@ -2,6 +2,7 @@
 #include <upscalers/IFeature.h>
 
 #include <mldn/MlDnSdk.h>
+#include <mldn/MlDnCapture.h>
 
 #include <mutex>
 #include <span>
@@ -78,6 +79,12 @@ class MlDnFeature : public virtual IFeature
   protected:
     MlDnFeature(unsigned int handleId, NVSDK_NGX_Parameter* parameters);
     ~MlDnFeature() override;
+
+#ifdef MLDN_CAPTURE
+    // A captured frame (capture builds): the model, what upscaled it, and every setting the context holds (sdk.*
+    // included), so a replay through the SDK can run it the same way
+    void FillCaptureInfo(MlDnCapture::OutputInfo& info);
+#endif
 
     MlDnContext _context = nullptr;
     feature_version _version {};

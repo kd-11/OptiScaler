@@ -5,6 +5,27 @@
 #include "nvsdk_ngx_vk.h"
 #include <misc/DeferredRelease.h>
 
+#ifdef MLDN_CAPTURE
+// Features can nest (one evaluating another inside its own evaluation): only the outermost one is captured
+static thread_local int evaluationDepth = 0;
+
+// What consumes a Ray Reconstruction feature's inputs, for the capture; nullptr = not captured
+static const char* CaptureBackend(Upscaler upscaler)
+{
+    switch (upscaler)
+    {
+    case Upscaler::DLSSD:
+        return "nvidia-rr";
+
+    case Upscaler::MLDN:
+        return "ml";
+
+    default:
+        return nullptr;
+    }
+}
+#endif
+
 bool IFeature_Vk::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice, VkCommandBuffer InCmdBuffer,
                        PFN_vkGetInstanceProcAddr InGIPA, PFN_vkGetDeviceProcAddr InGDPA,
                        NVSDK_NGX_Parameter* InParameters)
@@ -286,6 +307,29 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
         paramOutput->Resource.ImageViewInfo.Height = currentTarget.Height;
     }
 
+#ifdef MLDN_CAPTURE
+    // Capture builds: the game's inputs as they arrive, in the layout NGX takes them in (SHADER_READ_ONLY_OPTIMAL).
+    // The frame's job closes at the end of NVSDK_NGX_VULKAN_EvaluateFeature (MlDnCapture::EndEvaluate)
+    struct DepthScope
+    {
+        DepthScope() { ++evaluationDepth; }
+        ~DepthScope() { --evaluationDepth; }
+    } depthScope;
+
+    const char* captureBackend = evaluationDepth == 1 ? CaptureBackend(GetUpscalerType()) : nullptr;
+    const float rcasStrength = useRcas ? _actualSharpness.value_or(_sharpness) : 0.0f; // RCAS's setup zeroes _sharpness
+
+    if (captureBackend != nullptr)
+    {
+        unsigned int renderWidth = RenderWidth(), renderHeight = RenderHeight(), reset = 0;
+        GetRenderResolution(InParameters, &renderWidth, &renderHeight);
+        InParameters->Get(NVSDK_NGX_Parameter_Reset, &reset);
+        MlDnCapture::OnEvaluateVk(Device, PhysicalDevice, InCmdBuffer, *InParameters,
+                                  MlDnCapture::EvalInfo { renderWidth, renderHeight, DisplayWidth(), DisplayHeight(),
+                                                          (uint64_t) _frameCount, reset != 0, captureBackend });
+    }
+#endif
+
     UpscalerTime->Start(InCmdBuffer);
 
     auto evalResult = EvaluateInternal(InCmdBuffer, InParameters);
@@ -319,6 +363,22 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
                 break;
         }
     }
+
+#ifdef MLDN_CAPTURE
+    // Capture builds: the finished output (the backend and OptiScaler's passes, before the menu is drawn), in GENERAL
+    // as NGX writes it
+    if (captureBackend != nullptr && originalOutput.Image != VK_NULL_HANDLE && MlDnCapture::RecordingVk(InCmdBuffer))
+    {
+        MlDnCapture::OutputInfo info;
+        info.rcas = rcasStrength > 0.0f;
+        info.rcasSharpness = rcasStrength;
+        info.outputScaling = useOutputScaling;
+        CaptureOutputInfo(info);
+
+        MlDnCapture::OnOutputVk(InCmdBuffer, originalOutput.Image, originalOutput.Format, originalOutput.Width,
+                                originalOutput.Height, originalOutput.SubresourceRange, VK_IMAGE_LAYOUT_GENERAL, info);
+    }
+#endif
 
     _frameCount++;
 

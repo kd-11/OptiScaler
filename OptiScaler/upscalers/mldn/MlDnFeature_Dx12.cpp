@@ -304,42 +304,7 @@ bool MlDnFeatureDx12::EvaluateDlss(ID3D12GraphicsCommandList* list, NVSDK_NGX_Pa
 }
 
 #ifdef MLDN_CAPTURE
-// A captured frame (capture builds): the model, what upscaled it, and every setting the context holds (sdk.*
-// included), so a replay through the SDK can run it the same way
-void MlDnFeatureDx12::CaptureOutputInfo(MlDnCapture::OutputInfo& info)
-{
-    {
-        std::scoped_lock lock(_statusMutex);
-        info.model = _status.model;
-    }
-
-    info.build = _build;
-    info.upscaler = _ranName;
-
-    const auto* sdk = MlDnSdk::Api();
-    std::vector<MlDnSettingInfo> settings;
-    uint32_t count = 0;
-
-    if (sdk == nullptr || sdk->EnumerateSettings(_context, &count, nullptr) < MLDN_SUCCESS || count == 0)
-        return;
-
-    settings.resize(count);
-
-    for (auto& setting : settings)
-    {
-        setting.sType = MLDN_STYPE_SETTING_INFO;
-        setting.size = sizeof(setting);
-    }
-
-    if (sdk->EnumerateSettings(_context, &count, settings.data()) < MLDN_SUCCESS)
-        return;
-
-    for (uint32_t i = 0; i < count; i++)
-    {
-        if (settings[i].key != nullptr)
-            info.settings.emplace_back(settings[i].key, settings[i].value);
-    }
-}
+void MlDnFeatureDx12::CaptureOutputInfo(MlDnCapture::OutputInfo& info) { FillCaptureInfo(info); }
 #endif
 
 // FSR sharpens inside the SDK. DLSS and the display stage have no sharpening of their own, RCAS runs after them

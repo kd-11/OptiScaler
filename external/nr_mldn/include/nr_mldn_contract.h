@@ -63,7 +63,7 @@ typedef enum MlDnStructureType
 typedef enum MlDnBackend
 {
     MLDN_BACKEND_D3D12 = 1,
-    MLDN_BACKEND_VULKAN = 2,  // Vulkan 1.3 with synchronization2 and VK_KHR_push_descriptor (mldnVkGetDeviceRequirements). This release runs the model, the display stage and FSR 3.1 (FidelityFX's Vulkan library) on Vulkan.
+    MLDN_BACKEND_VULKAN = 2,  // Vulkan 1.3 with synchronization2 and VK_KHR_push_descriptor (mldnVkGetDeviceRequirements). This release runs the model, the display stage and FSR on Vulkan: FSR 4 with the FSR SDK 2.4 Vulkan libraries where the GPU has it, else FSR 3.1.
     MLDN_BACKEND_MAX_ENUM = 0x7FFFFFFF
 } MlDnBackend;
 
