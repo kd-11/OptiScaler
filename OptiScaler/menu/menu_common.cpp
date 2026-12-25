@@ -4846,24 +4846,28 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
 
     ImGui::PushItemWidth(200.0f * menuResScale);
 
-    // Model: Auto is the SDK's default, the newest stable model
-    const MlDnSdk::Model* newest = nullptr;
-
-    for (const auto& model : models)
-    {
-        if (model.status == MLDN_MODEL_STATUS_STABLE &&
-            (newest == nullptr || model.id.family > newest->id.family ||
-             (model.id.family == newest->id.family && model.id.version > newest->id.version)))
-            newest = &model;
-    }
+    // Model: Auto is the SDK's default, the newest stable model; the two preferences are the SDK's automatic choice
+    // for performance or quality, the rest pick a version
+    const MlDnSdk::Model* newest = MlDnSdk::AutoPick(models, MLDN_MODEL_AUTO_DEFAULT);
+    const MlDnSdk::Model* fastest = MlDnSdk::AutoPick(models, MLDN_MODEL_AUTO_PREFER_PERFORMANCE);
+    const MlDnSdk::Model* best = MlDnSdk::AutoPick(models, MLDN_MODEL_AUTO_PREFER_QUALITY);
 
     const std::string modelCode = config->MLDNModel.value_or_default();
-    const MlDnSdk::Model* configured = newest;
+    const MlDnSdk::Model* configured = modelCode == MlDnSdk::kModelAutoPerformance ? fastest
+                                       : modelCode == MlDnSdk::kModelAutoQuality   ? best
+                                                                                   : newest;
 
     {
+        // "MLDN 7.5.0", as the active model is shown: the full names don't fit the combo
+        auto pickName = [](const MlDnSdk::Model* model)
+        { return model != nullptr ? "MLDN " + MlDnSdk::VersionString(model->id.version) : std::string("none"); };
         std::vector<MenuOption<std::string>> options;
-        options.push_back({ "auto", StrFmt("Auto (%s)", newest != nullptr ? newest->name.c_str() : "none"),
-                            "The newest stable model" });
+        options.push_back(
+            { MlDnSdk::kModelAuto, StrFmt("Auto (%s)", pickName(newest).c_str()), "The newest stable model" });
+        options.push_back({ MlDnSdk::kModelAutoPerformance, StrFmt("Performance (%s)", pickName(fastest).c_str()),
+                            "Automatic: the fastest model in this release" });
+        options.push_back({ MlDnSdk::kModelAutoQuality, StrFmt("Quality (%s)", pickName(best).c_str()),
+                            "Automatic: the best looking model in this release" });
 
         for (const auto& model : models)
         {

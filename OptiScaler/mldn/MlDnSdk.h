@@ -22,8 +22,18 @@ struct Model
     uint32_t verdict = MLDN_VERDICT_COMPATIBLE;
     uint32_t capabilities = 0;
     uint32_t settingCount = 0;
+    uint32_t autoRoles = 0; // MlDnModelAutoRole: the automatic choices that may pick it (0 from an older DLL)
     std::string verdictReason;
 };
+
+// [MLDN] Model codes for the automatic choices: the SDK's default, and its performance / quality preferences
+inline constexpr const char* kModelAuto = "auto";
+inline constexpr const char* kModelAutoPerformance = "auto-performance";
+inline constexpr const char* kModelAutoQuality = "auto-quality";
+
+// The model an automatic choice picks from this list, as the DLL picks it (preference 0 = the default): the newest
+// stable model of the newest family among those the preference may pick, else the default. nullptr: none
+const Model* AutoPick(const std::vector<Model>& models, uint32_t preference);
 
 // Loads the DLL and creates the instance on the first call, later calls return that result. reason says why not
 bool Load(std::string* reason = nullptr);

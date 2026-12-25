@@ -1,10 +1,10 @@
 // Generated from the MLDN SDK contract -- do not edit.
-// MLDN SDK contract 0.0.1-dev (nr_mldn.dll 0.0.1).
+// MLDN SDK contract 0.1.0-dev (nr_mldn.dll 0.1.0).
 #pragma once
 
-#define MLDN_CONTRACT_VERSION MLDN_MAKE_VERSION(0, 0, 1)
-#define MLDN_CONTRACT_VERSION_STRING "0.0.1-dev"
-#define MLDN_SDK_RELEASE_STRING "0.0.1"
+#define MLDN_CONTRACT_VERSION MLDN_MAKE_VERSION(0, 1, 0)
+#define MLDN_CONTRACT_VERSION_STRING "0.1.0-dev"
+#define MLDN_SDK_RELEASE_STRING "0.1.0"
 #define MLDN_DLL_NAME "nr_mldn.dll"
 
 // Longest string the SDK returns, terminator included.
@@ -109,6 +109,24 @@ typedef enum MlDnModelCapabilities
     MLDN_MODEL_CAPABILITIES_MAX_ENUM = 0x7FFFFFFF
 } MlDnModelCapabilities;
 
+// Automatic model choice: MlDnModelSelector.version when family is 0. A DLL older than 0.1.0 treats every value as
+// DEFAULT. (since 0.1.0)
+typedef enum MlDnModelAuto
+{
+    MLDN_MODEL_AUTO_DEFAULT = 0,  // The newest stable model of the newest family.
+    MLDN_MODEL_AUTO_PREFER_PERFORMANCE = 1,  // The newest stable model picked for performance (MLDN_MODEL_AUTO_ROLE_PERFORMANCE).
+    MLDN_MODEL_AUTO_PREFER_QUALITY = 2,  // The newest stable model picked for quality (MLDN_MODEL_AUTO_ROLE_QUALITY).
+    MLDN_MODEL_AUTO_MAX_ENUM = 0x7FFFFFFF
+} MlDnModelAuto;
+
+// Which automatic choices may pick a model (MlDnModelInfo.autoRoles). (since 0.1.0)
+typedef enum MlDnModelAutoRole
+{
+    MLDN_MODEL_AUTO_ROLE_PERFORMANCE = 1,  // Picked by MLDN_MODEL_AUTO_PREFER_PERFORMANCE.
+    MLDN_MODEL_AUTO_ROLE_QUALITY = 2,  // Picked by MLDN_MODEL_AUTO_PREFER_QUALITY.
+    MLDN_MODEL_AUTO_ROLE_MAX_ENUM = 0x7FFFFFFF
+} MlDnModelAutoRole;
+
 // (since 0.0.1)
 typedef enum MlDnVerdict
 {
@@ -136,6 +154,12 @@ typedef enum MlDnInputId
     MLDN_INPUT_DIFFUSE_HIT_DISTANCE = 22,
     MLDN_INPUT_REFLECTED_ALBEDO = 23,
     MLDN_INPUT_COLOR_BIAS_MASK = 24,
+    MLDN_INPUT_TRANSPARENCY_LAYER = 25,
+    MLDN_INPUT_TRANSPARENCY_HINT = 26,
+    MLDN_INPUT_TRANSPARENCY_COMPOSITION_MASK = 27,
+    MLDN_INPUT_SHADOW_HINT = 28,
+    MLDN_INPUT_REFLECTION_HINT = 29,
+    MLDN_INPUT_RESPONSIVITY_MASK = 30,
     MLDN_INPUT_ID_MAX_ENUM = 0x7FFFFFFF
 } MlDnInputId;
 
@@ -268,6 +292,7 @@ typedef enum MlDnFrameFlags
     MLDN_FRAME_FLAG_RESET = 1,  // Drop every history (the denoiser's and the upscaler's).
     MLDN_FRAME_FLAG_HAS_WORLD_TO_VIEW = 2,
     MLDN_FRAME_FLAG_HAS_VIEW_TO_CLIP = 4,
+    MLDN_FRAME_FLAG_TRANSPARENCY_LAYER_IN_COLOR = 8,  // TRANSPARENCY_LAYER is already blended into COLOR (COLOR = what lies beneath x (1 - a) + rgb): it is taken out before denoising and composited back over the result. Unset: COLOR holds no layer; it is only composited over the result.
     MLDN_FRAME_FLAGS_MAX_ENUM = 0x7FFFFFFF
 } MlDnFrameFlags;
 
@@ -305,12 +330,13 @@ typedef struct MlDnExtent2D
     uint32_t height;
 } MlDnExtent2D;
 
-// family 0 = the default model (the newest stable model of the newest family); version 0 = the newest stable version
-// of that family. (since 0.0.1, frozen: never changes)
+// family 0 = automatic: version is then an MlDnModelAuto preference (0 = the default model, the newest stable model
+// of the newest family). family != 0 = explicit: that family, version 0 = its newest stable version, else that exact
+// version. (since 0.0.1, frozen: never changes)
 typedef struct MlDnModelSelector
 {
-    uint32_t family;  // Model major, e.g. 7 for v7.
-    uint32_t version;  // MLDN_MAKE_VERSION packed, or 0.
+    uint32_t family;  // Model major, e.g. 7 for v7; 0 = automatic.
+    uint32_t version;  // MLDN_MAKE_VERSION packed, or 0; with family 0, an MlDnModelAuto value.
 } MlDnModelSelector;
 
 // (since 0.0.1, frozen: never changes)
@@ -381,7 +407,7 @@ typedef struct MlDnModelInfo
     uint32_t capabilities;  // MlDnModelCapabilities
     uint32_t verdict;  // MlDnVerdict for this client (and device, when one was passed).
     const char* build;  // The model version's build identifier (informational, for logs and bug reports).
-    const char* hash;  // SHA-256 of the graph payload, hex.
+    const char* hash;  // SHA-256 of the graph payload (with the model's extra payloads, if any), hex.
     const char* displayName;
     const char* verdictReason;  // Why not compatible; empty when compatible.
     MlDnExtent2D maxRenderSize;  // 0 x 0 = no limit.
@@ -390,6 +416,7 @@ typedef struct MlDnModelInfo
     uint32_t inputCount;
     const MlDnModelInput* inputs;  // Every catalog input with this model's usage.
     uint32_t settingCount;  // Settings of this model version: the sdk.* keys and the version's tunables (mldnEnumerateSettings on a context lists them with values). A version with no tunables runs its defaults.
+    uint32_t autoRoles;  // MlDnModelAutoRole: the automatic choices that may pick this model (since 0.1.0).
 } MlDnModelInfo;
 
 // Chain on MlDnContextCreateInfo. Absent = all zero values: the conventions of DLSS Ray Reconstruction titles,
@@ -603,6 +630,7 @@ MLDN_STATIC_ASSERT(offsetof(MlDnModelInfo, costMs1440p) == 84, MlDnModelInfo_cos
 MLDN_STATIC_ASSERT(offsetof(MlDnModelInfo, inputCount) == 88, MlDnModelInfo_inputCount);
 MLDN_STATIC_ASSERT(offsetof(MlDnModelInfo, inputs) == 96, MlDnModelInfo_inputs);
 MLDN_STATIC_ASSERT(offsetof(MlDnModelInfo, settingCount) == 104, MlDnModelInfo_settingCount);
+MLDN_STATIC_ASSERT(offsetof(MlDnModelInfo, autoRoles) == 108, MlDnModelInfo_autoRoles);
 MLDN_STATIC_ASSERT(sizeof(MlDnConventions) == 64, MlDnConventions_sizeof);
 MLDN_STATIC_ASSERT(offsetof(MlDnConventions, sType) == 0, MlDnConventions_sType);
 MLDN_STATIC_ASSERT(offsetof(MlDnConventions, size) == 4, MlDnConventions_size);
@@ -794,3 +822,6 @@ MLDN_API MlDnResult MLDN_CALL mldnGetProfileStages(MlDnContext context, uint32_t
 #define MLDN_SETTING_V7_CLEAN_CONFIRM_FRAMES "v7.clean.confirm_frames"
 #define MLDN_SETTING_V7_CLEAN_MAX_NOISE "v7.clean.max_noise"
 #define MLDN_SETTING_V7_DISPLAY_STILL_FRAMES "v7.display.still_frames"
+#define MLDN_SETTING_V7_SHADING_NORMAL_DETAIL "v7.shading.normal_detail"
+#define MLDN_SETTING_V10_SHADING_NORMAL_DETAIL "v10.shading.normal_detail"
+#define MLDN_SETTING_V10_PERF_TRIM_POOLING "v10.perf.trim_pooling"

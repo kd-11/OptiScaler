@@ -238,6 +238,26 @@ std::string MlDnSdk::Version()
     return std::format("{}, contract {}", loader.runtime.build, VersionString(loader.runtime.contractVersion));
 }
 
+const MlDnSdk::Model* MlDnSdk::AutoPick(const std::vector<Model>& models, uint32_t preference)
+{
+    const uint32_t role = preference == MLDN_MODEL_AUTO_PREFER_PERFORMANCE ? MLDN_MODEL_AUTO_ROLE_PERFORMANCE
+                          : preference == MLDN_MODEL_AUTO_PREFER_QUALITY   ? MLDN_MODEL_AUTO_ROLE_QUALITY
+                                                                           : 0u;
+    const Model* best = nullptr;
+
+    for (const auto& model : models)
+    {
+        if (model.status != MLDN_MODEL_STATUS_STABLE || (role != 0 && (model.autoRoles & role) == 0))
+            continue;
+
+        if (best == nullptr || model.id.family > best->id.family ||
+            (model.id.family == best->id.family && model.id.version > best->id.version))
+            best = &model;
+    }
+
+    return best != nullptr || role == 0 ? best : AutoPick(models, MLDN_MODEL_AUTO_DEFAULT);
+}
+
 std::vector<MlDnSdk::Model> MlDnSdk::Models(ID3D12Device* device)
 {
     std::lock_guard lock(sdkMutex);
@@ -289,6 +309,7 @@ std::vector<MlDnSdk::Model> MlDnSdk::Models(ID3D12Device* device)
         m.verdict = info.verdict;
         m.capabilities = info.capabilities;
         m.settingCount = info.settingCount;
+        m.autoRoles = info.autoRoles;
         m.verdictReason = info.verdictReason ? info.verdictReason : "";
         models.push_back(m);
 

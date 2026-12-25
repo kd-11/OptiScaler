@@ -1,5 +1,5 @@
 // Generated from the MLDN SDK contract -- do not edit.
-// MLDN SDK: the D3D12 backend structs (contract 0.0.1-dev).
+// MLDN SDK: the D3D12 backend structs (contract 0.1.0-dev).
 #pragma once
 
 #include <d3d12.h>

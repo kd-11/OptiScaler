@@ -1,5 +1,5 @@
 // Generated from the MLDN SDK contract -- do not edit.
-// MLDN SDK: the developer build of nr_mldn.dll (contract 0.0.1-dev): its extra entry points, flags and
+// MLDN SDK: the developer build of nr_mldn.dll (contract 0.1.0-dev): its extra entry points, flags and
 // setting keys. The public build has none of them: the calls aren't exported, the flags are ignored
 // (MLDN_WARN_IGNORED) and the keys read as unknown (MLDN_ERROR_NOT_FOUND). Not part of the public SDK.
 #pragma once
@@ -59,6 +59,10 @@ MLDN_API MlDnResult MLDN_CALL mldnRegisterModel(MlDnInstance instance, const voi
 #define MLDN_SETTING_V7_DEBUG_OUTPUT "v7.debug.output"
 #define MLDN_SETTING_V7_DEBUG_GATE_LOW "v7.debug.gate_low"
 #define MLDN_SETTING_V7_DEBUG_GATE_HIGH "v7.debug.gate_high"
+#define MLDN_SETTING_V10_PERF_TILED_DISPATCH "v10.perf.tiled_dispatch"
+#define MLDN_SETTING_V10_ALBEDO_STOP "v10.albedo_stop"
+#define MLDN_SETTING_V10_HISTORY_JITTER "v10.history.jitter"
+#define MLDN_SETTING_V10_DEBUG_REFERENCE "v10.debug.reference"
 
 // The developer entry points of a DLL mldnLoaderOpen opened (include nr_mldn_loader.h first).
 // MLDN_ERROR_NOT_FOUND: a public build, which exports none of them.

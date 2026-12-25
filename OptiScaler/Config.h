@@ -346,7 +346,7 @@ class Config
 #endif
 
     // MLDN (the Denoising tab's MLDN box), applied to a running MLDN feature from its next frame
-    CustomOptional<std::string> MLDNModel { "auto" }; // auto = the newest stable model, else a version (7.0.0)
+    CustomOptional<std::string> MLDNModel { "auto" }; // auto = the newest stable model, auto-performance / auto-quality = the automatic choice with that preference, else a version (7.0.0)
     CustomOptional<RRUpscaler> MLDNUpscaler { RRUpscaler::Auto };
     CustomOptional<uint32_t> MLDNDlssPreset { 11 }; // the DLSS upscaler's render preset, 11 = K
     CustomOptional<float> MLDNSharpness { 0.5f };   // FSR's own sharpening, OptiScaler's RCAS after DLSS / the display stage

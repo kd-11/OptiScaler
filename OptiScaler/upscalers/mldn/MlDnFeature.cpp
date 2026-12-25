@@ -205,6 +205,18 @@ const char* MlDnFeature::InputName(uint32_t input)
         return "reflected albedo";
     case MLDN_INPUT_COLOR_BIAS_MASK:
         return "colour bias mask";
+    case MLDN_INPUT_TRANSPARENCY_LAYER:
+        return "transparency layer";
+    case MLDN_INPUT_TRANSPARENCY_HINT:
+        return "transparency hint";
+    case MLDN_INPUT_TRANSPARENCY_COMPOSITION_MASK:
+        return "transparency composition mask";
+    case MLDN_INPUT_SHADOW_HINT:
+        return "shadow hint";
+    case MLDN_INPUT_REFLECTION_HINT:
+        return "reflection hint";
+    case MLDN_INPUT_RESPONSIVITY_MASK:
+        return "responsivity mask";
     default:
         return "?";
     }
@@ -238,14 +250,22 @@ static uint32_t HintFor(RRUpscaler asked, bool dlss)
     }
 }
 
-// The model a [MLDN] Model code names: auto = the SDK's default (the newest stable model), else a version. why says
-// why it can't run on this device
+// The model a [MLDN] Model code names: auto = the SDK's default (the newest stable model), auto-performance /
+// auto-quality = the SDK's automatic choice with that preference, else a version. why says why it can't run on this
+// device
 static bool ModelFor(const std::string& code, ID3D12Device* device, MlDnModelSelector& selector, std::string& why)
 {
     selector = {};
 
-    if (code.empty() || code == "auto")
+    if (code.empty() || code == MlDnSdk::kModelAuto)
         return true;
+
+    if (code == MlDnSdk::kModelAutoPerformance || code == MlDnSdk::kModelAutoQuality)
+    {
+        selector.version = code == MlDnSdk::kModelAutoPerformance ? MLDN_MODEL_AUTO_PREFER_PERFORMANCE
+                                                                  : MLDN_MODEL_AUTO_PREFER_QUALITY;
+        return true;
+    }
 
     for (const auto& model : MlDnSdk::Models(device))
     {
