@@ -6,6 +6,7 @@
 #include <misc/IdentifyGpu.h>
 #include <proxies/D3D12_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
+#include <proxies/KernelBase_Proxy.h>
 
 #include <mutex>
 #include <optional>
@@ -315,6 +316,30 @@ ffxReturnCode_t CreateDriverFgContext(ffxContext* context, ffxCreateContextDescH
 }
 } // namespace
 
+// True while this thread holds the loader lock, e.g. in our DllMain when the game's FFX dlls are loaded before us.
+// amdvkffx64 checks the FFX dll's signature, which can go online and then never returns under the loader lock.
+static bool LoaderLockHeld()
+{
+    using PFN_RtlIsCriticalSectionLockedByThread = BOOLEAN(NTAPI*)(PRTL_CRITICAL_SECTION);
+    static auto isLockedByThread = reinterpret_cast<PFN_RtlIsCriticalSectionLockedByThread>(
+        KernelBaseProxy::GetProcAddress_()(KernelBaseProxy::GetModuleHandleW_()(L"ntdll.dll"),
+                                           "RtlIsCriticalSectionLockedByThread"));
+
+    if (isLockedByThread == nullptr)
+        return false;
+
+    // PEB::LoaderLock
+#ifdef _WIN64
+    constexpr size_t loaderLockOffset = 0x110;
+#else
+    constexpr size_t loaderLockOffset = 0xA0;
+#endif
+    auto peb = reinterpret_cast<uint8_t*>(NtCurrentTeb()->ProcessEnvironmentBlock);
+    auto loaderLock = *reinterpret_cast<PRTL_CRITICAL_SECTION*>(peb + loaderLockOffset);
+
+    return loaderLock != nullptr && isLockedByThread(loaderLock);
+}
+
 // amdvkffx64 only gives out providers when it sees a signed FFX SDK dll loaded in the process.
 static FSR4DriverDll amdvkffx64 { L"amdvkffx64.dll",
                                   { L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll",
@@ -372,6 +397,10 @@ bool FSR4DriverProviderVk::Init()
     if (initTried)
         return IsAvailable();
 
+    // Not during dll loading, the next call tries again
+    if (LoaderLockHeld())
+        return false;
+
     initTried = true;
 
     auto upscaler = GetProvider(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE);
@@ -405,6 +434,10 @@ bool FSR4DriverProviderVk::InitFg()
 
     if (initTried)
         return IsFgAvailable();
+
+    // Not during dll loading, the next call tries again
+    if (LoaderLockHeld())
+        return false;
 
     initTried = true;
 
