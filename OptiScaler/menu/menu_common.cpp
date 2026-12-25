@@ -623,6 +623,16 @@ inline std::string StrFmt(const char* fmt, ...)
 
 static std::string NameWithVersion(IFeature* feature)
 {
+    // MLDN: the model's name (its version is the model's)
+    if (feature->GetUpscalerType() == Upscaler::MLDN)
+    {
+        if (auto* mldn = dynamic_cast<MlDnFeature*>(feature); mldn != nullptr)
+        {
+            if (auto model = mldn->GetStatus().model; !model.empty())
+                return model;
+        }
+    }
+
     const auto version = feature->Version();
     return StrFmt("%s %u.%u.%u", feature->ShortName().c_str(), version.major, version.minor, version.patch);
 }
@@ -4690,17 +4700,21 @@ void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
         ImGui::EndTable();
     }
 
-    // What nr_mldn.dll offers, a model that can't run on this GPU says why
+    // A model that can't run on this GPU says why. Capture builds also show the DLL's build and every model
     if (MlDnSdk::Api() != nullptr)
     {
+#ifdef MLDN_CAPTURE
         ImGui::TextDisabled("%s", MlDnSdk::Version().c_str());
+#endif
 
         for (const auto& model : MlDnSdk::Models(state.currentD3D12Device))
         {
-            if (model.verdict == MLDN_VERDICT_COMPATIBLE)
-                ImGui::BulletText("%s", model.name.c_str());
-            else
+            if (model.verdict != MLDN_VERDICT_COMPATIBLE)
                 ImGui::BulletText("%s: %s", model.name.c_str(), model.verdictReason.c_str());
+#ifdef MLDN_CAPTURE
+            else
+                ImGui::BulletText("%s", model.name.c_str());
+#endif
         }
     }
 
@@ -4846,8 +4860,9 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
 
     ImGui::PushItemWidth(200.0f * menuResScale);
 
-    // Model: Auto is the SDK's default, the newest stable model; the two preferences are the SDK's automatic choice
-    // for performance or quality, the rest pick a version
+    // Model: the SDK's automatic choices for performance and for quality, each model listed once under its own name.
+    // The default (auto, the newest stable model) and a version set in the ini show as the entry that runs the same
+    // model. Capture builds also list the models neither choice picks (model blobs, older versions)
     const MlDnSdk::Model* newest = MlDnSdk::AutoPick(models, MLDN_MODEL_AUTO_DEFAULT);
     const MlDnSdk::Model* fastest = MlDnSdk::AutoPick(models, MLDN_MODEL_AUTO_PREFER_PERFORMANCE);
     const MlDnSdk::Model* best = MlDnSdk::AutoPick(models, MLDN_MODEL_AUTO_PREFER_QUALITY);
@@ -4857,39 +4872,71 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
                                        : modelCode == MlDnSdk::kModelAutoQuality   ? best
                                                                                    : newest;
 
+    for (const auto& model : models)
     {
-        // "MLDN 7.5.0", as the active model is shown: the full names don't fit the combo
-        auto pickName = [](const MlDnSdk::Model* model)
-        { return model != nullptr ? "MLDN " + MlDnSdk::VersionString(model->id.version) : std::string("none"); };
+        if (MlDnSdk::VersionString(model.id.version) == modelCode)
+            configured = &model;
+    }
+
+    {
+        std::vector<const MlDnSdk::Model*> listed;
         std::vector<MenuOption<std::string>> options;
-        options.push_back(
-            { MlDnSdk::kModelAuto, StrFmt("Auto (%s)", pickName(newest).c_str()), "The newest stable model" });
-        options.push_back({ MlDnSdk::kModelAutoPerformance, StrFmt("Performance (%s)", pickName(fastest).c_str()),
-                            "Automatic: the fastest model in this release" });
-        options.push_back({ MlDnSdk::kModelAutoQuality, StrFmt("Quality (%s)", pickName(best).c_str()),
-                            "Automatic: the best looking model in this release" });
 
-        for (const auto& model : models)
+        auto add = [&](const MlDnSdk::Model* model, const std::string& code, const std::string& label,
+                       const std::string& tooltip)
         {
-            MenuOption<std::string> option { MlDnSdk::VersionString(model.id.version), model.name };
+            if (model == nullptr || std::find(listed.begin(), listed.end(), model) != listed.end())
+                return;
 
-            if (model.status == MLDN_MODEL_STATUS_DEPRECATED)
-                option.label += " (deprecated)";
-#ifdef MLDN_CAPTURE
-            else if (model.status == MLDN_MODEL_STATUS_DEVELOPMENT) // model blobs, the developer build of the DLL
-                option.label += " (development)";
-#endif
-
-            option.set_disabled(model.verdict != MLDN_VERDICT_COMPATIBLE, model.verdictReason);
-
-            if (option.value == modelCode)
-                configured = &model;
-
+            MenuOption<std::string> option { code, label, tooltip };
+            option.set_disabled(model->verdict != MLDN_VERDICT_COMPATIBLE, model->verdictReason);
+            listed.push_back(model);
             options.push_back(option);
+        };
+
+        if (fastest != nullptr && best != nullptr && fastest != best)
+        {
+            add(fastest, MlDnSdk::kModelAutoPerformance, fastest->name + " (performance)", "The faster model");
+            add(best, MlDnSdk::kModelAutoQuality, best->name + " (quality)", "The best looking model");
         }
 
-        PopulateCombo("Model", config->MLDNModel, options);
-        ShowTooltip("Which MLDN version denoises.\n"
+        // One model, or a DLL without the automatic choices: the default
+        add(newest, MlDnSdk::kModelAuto, newest != nullptr ? newest->name : std::string(), "The newest model");
+
+#ifdef MLDN_CAPTURE
+        for (const auto& model : models)
+        {
+            std::string label = model.name;
+
+            if (model.status == MLDN_MODEL_STATUS_DEPRECATED)
+                label += " (deprecated)";
+            else if (model.status == MLDN_MODEL_STATUS_DEVELOPMENT) // model blobs, the developer build of the DLL
+                label += " (development)";
+
+            add(&model, MlDnSdk::VersionString(model.id.version), label, "");
+        }
+#endif
+
+        // A version from the ini that no entry above runs
+        if (configured != nullptr)
+            add(configured, MlDnSdk::VersionString(configured->id.version), configured->name, "Set in the ini");
+
+        // The entry that runs the configured model; the config only changes when another one is picked
+        std::string shown = modelCode;
+
+        for (size_t i = 0; i < listed.size(); i++)
+        {
+            if (listed[i] == configured)
+                shown = options[i].value;
+        }
+
+        std::string picked = shown;
+        PopulateCombo("Model", picked, options);
+
+        if (picked != shown)
+            config->MLDNModel = picked;
+
+        ShowTooltip("Which MLDN model denoises: performance is the faster one, quality the best looking.\n"
                     "Switching drops the denoiser's history, it builds up again over a few frames");
     }
 

@@ -823,5 +823,6 @@ MLDN_API MlDnResult MLDN_CALL mldnGetProfileStages(MlDnContext context, uint32_t
 #define MLDN_SETTING_V7_CLEAN_MAX_NOISE "v7.clean.max_noise"
 #define MLDN_SETTING_V7_DISPLAY_STILL_FRAMES "v7.display.still_frames"
 #define MLDN_SETTING_V7_SHADING_NORMAL_DETAIL "v7.shading.normal_detail"
+#define MLDN_SETTING_V7_DETAIL_BLEND "v7.detail.blend"
 #define MLDN_SETTING_V10_SHADING_NORMAL_DETAIL "v10.shading.normal_detail"
 #define MLDN_SETTING_V10_PERF_TRIM_POOLING "v10.perf.trim_pooling"

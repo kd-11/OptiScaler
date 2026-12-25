@@ -16,7 +16,8 @@ namespace MlDnSdk
 struct Model
 {
     MlDnModelSelector id {};
-    std::string name;  // "MLDN v7 7.0.0"
+    std::string name;        // "MLDN v7.5", capture builds add the version: "MLDN v7.5 7.5.0"
+    std::string displayName; // "MLDN v7.5" (MlDnModelInfo::displayName)
     std::string build; // the model's build name (MlDnModelInfo::build)
     uint32_t status = MLDN_MODEL_STATUS_STABLE;
     uint32_t verdict = MLDN_VERDICT_COMPATIBLE;

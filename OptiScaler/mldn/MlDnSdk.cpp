@@ -303,7 +303,12 @@ std::vector<MlDnSdk::Model> MlDnSdk::Models(ID3D12Device* device)
         const auto& info = infos[i];
         Model m;
         m.id = info.id;
-        m.name = std::format("{} {}", info.displayName ? info.displayName : "MLDN", VersionString(info.id.version));
+        m.displayName = info.displayName ? info.displayName : "MLDN";
+#ifdef MLDN_CAPTURE
+        m.name = std::format("{} {}", m.displayName, VersionString(info.id.version));
+#else
+        m.name = m.displayName;
+#endif
         m.build = info.build ? info.build : "";
         m.status = info.status;
         m.verdict = info.verdict;
