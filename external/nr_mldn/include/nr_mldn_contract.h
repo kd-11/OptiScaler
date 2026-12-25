@@ -160,6 +160,7 @@ typedef enum MlDnInputId
     MLDN_INPUT_SHADOW_HINT = 28,
     MLDN_INPUT_REFLECTION_HINT = 29,
     MLDN_INPUT_RESPONSIVITY_MASK = 30,
+    MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY = 31,  // (since 0.1.0)
     MLDN_INPUT_ID_MAX_ENUM = 0x7FFFFFFF
 } MlDnInputId;
 
@@ -292,7 +293,6 @@ typedef enum MlDnFrameFlags
     MLDN_FRAME_FLAG_RESET = 1,  // Drop every history (the denoiser's and the upscaler's).
     MLDN_FRAME_FLAG_HAS_WORLD_TO_VIEW = 2,
     MLDN_FRAME_FLAG_HAS_VIEW_TO_CLIP = 4,
-    MLDN_FRAME_FLAG_TRANSPARENCY_LAYER_IN_COLOR = 8,  // TRANSPARENCY_LAYER is already blended into COLOR (COLOR = what lies beneath x (1 - a) + rgb): it is taken out before denoising and composited back over the result. Unset: COLOR holds no layer; it is only composited over the result.
     MLDN_FRAME_FLAGS_MAX_ENUM = 0x7FFFFFFF
 } MlDnFrameFlags;
 

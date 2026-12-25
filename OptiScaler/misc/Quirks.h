@@ -33,6 +33,9 @@ enum class GameQuirk : uint64_t
     DLSSGFrameLatencyWaitable, // Game waits on the frame latency waitable, SL must not consume it too
     HideFsr4,       // FFX inputs: game's options menu breaks when every upscaler it knows is available (BeamNG)
     ExtendedSearch, // Extend the search when normal lookup fails (Phantom Blade Zero)
+    // DLSSD.ColorBeforeParticles holds the premultiplied particle / fog layer itself, not the colour before it, and the
+    // colour lacks that layer (Cyberpunk 2077): MLDN blends it over the result
+    ParticleLayerOverlay,
     // Don't forget to add the new entry to printQuirks
     _
 };

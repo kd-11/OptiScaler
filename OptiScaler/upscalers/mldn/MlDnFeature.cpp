@@ -6,8 +6,10 @@
 #include <misc/IdentifyGpu.h>
 #include <mldn/MlDnSettings.h>
 
+#include <algorithm>
 #include <cstring>
 #include <format>
+#include <string_view>
 #include <vector>
 
 bool MlDnFeature::DlssAvailable(const LUID* adapter, std::string* reason)
@@ -59,6 +61,8 @@ bool MlDnFeature::DlssAvailable(const LUID* adapter, std::string* reason)
 #define MLDN_NGX_ViewToClip "ViewToClipMatrix"
 #define MLDN_NGX_SpecularHitDistance "DLSSD.SpecularHitDistance"
 #define MLDN_NGX_ReflectedAlbedo "DLSSD.ReflectedAlbedo"
+#define MLDN_NGX_ColorBeforeTransparency "DLSSD.ColorBeforeTransparency"
+#define MLDN_NGX_ColorBeforeParticles "DLSSD.ColorBeforeParticles"
 
 static const MlDnFeature::InputKey inputKeys[] = {
     { MLDN_INPUT_COLOR, NVSDK_NGX_Parameter_Color, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
@@ -82,9 +86,37 @@ static const MlDnFeature::InputKey inputKeys[] = {
     { MLDN_INPUT_COLOR_BIAS_MASK, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
       NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X,
       NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y },
+    // Transparency, in either form. A layer blended over the result: DLSS's transparency layer (its single-texture form;
+    // with a separate opacity texture it is left out), or the particle layer a game sends under ColorBeforeParticles
+    // (GameQuirk::ParticleLayerOverlay). Else the colour as it was before the transparent passes: MLDN denoises it and
+    // puts back what those passes changed. Neither colour-before buffer has a subrect of its own, they sit where the color
+    // does. The other colour-before buffers are left out: games don't agree on what they hold
+    { MLDN_INPUT_TRANSPARENCY_LAYER, NVSDK_NGX_Parameter_DLSS_TransparencyLayer,
+      NVSDK_NGX_Parameter_DLSS_TransparencyLayer_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_TransparencyLayer_Subrect_Base_Y },
+    { MLDN_INPUT_TRANSPARENCY_LAYER, MLDN_NGX_ColorBeforeParticles, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+      NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
+    { MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY, MLDN_NGX_ColorBeforeTransparency,
+      NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
 };
 
 std::span<const MlDnFeature::InputKey> MlDnFeature::InputKeys() { return inputKeys; }
+
+static bool HasResource(const NVSDK_NGX_Parameter* p, const char* key)
+{
+    void* resource = nullptr;
+    return p->Get(key, &resource) == NVSDK_NGX_Result_Success && resource != nullptr;
+}
+
+bool MlDnFeature::UseInput(const InputKey& key, const NVSDK_NGX_Parameter* p)
+{
+    if (key.resource == std::string_view(NVSDK_NGX_Parameter_DLSS_TransparencyLayer))
+        return !HasResource(p, NVSDK_NGX_Parameter_DLSS_TransparencyLayerOpacity);
+
+    if (key.resource == std::string_view(MLDN_NGX_ColorBeforeParticles))
+        return State::Instance().gameQuirks[GameQuirk::ParticleLayerOverlay];
+
+    return true;
+}
 
 #ifdef MLDN_CAPTURE
 void MlDnFeature::FillCaptureInfo(MlDnCapture::OutputInfo& info)
@@ -207,6 +239,8 @@ const char* MlDnFeature::InputName(uint32_t input)
         return "colour bias mask";
     case MLDN_INPUT_TRANSPARENCY_LAYER:
         return "transparency layer";
+    case MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY:
+        return "colour before transparency";
     case MLDN_INPUT_TRANSPARENCY_HINT:
         return "transparency hint";
     case MLDN_INPUT_TRANSPARENCY_COMPOSITION_MASK:

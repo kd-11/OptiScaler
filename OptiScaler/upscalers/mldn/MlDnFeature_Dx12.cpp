@@ -7,6 +7,7 @@
 #include <proxies/FfxApi_Proxy.h>
 #include <proxies/NVNGX_Proxy.h>
 
+#include <algorithm>
 #include <cstring>
 #include <format>
 #include <vector>
@@ -356,6 +357,11 @@ bool MlDnFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
 
     for (const auto& key : keys)
     {
+        // the first entry the frame takes for each input
+        if (!UseInput(key, InParameters) ||
+            std::any_of(inputs.begin(), inputs.begin() + inputCount, [&](const MlDnFrameInput& in) { return in.input == key.input; }))
+            continue;
+
         auto* resource = Resource(InParameters, key.resource);
 
         if (resource == nullptr)

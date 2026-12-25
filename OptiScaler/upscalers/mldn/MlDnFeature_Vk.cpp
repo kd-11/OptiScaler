@@ -13,6 +13,7 @@
 
 #include <nr_mldn_vulkan.h>
 
+#include <algorithm>
 #include <cstring>
 #include <format>
 #include <vector>
@@ -499,6 +500,11 @@ bool MlDnFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
 
     for (const auto& key : keys)
     {
+        // the first entry the frame takes for each input
+        if (!UseInput(key, InParameters) ||
+            std::any_of(inputs.begin(), inputs.begin() + inputCount, [&](const MlDnFrameInput& in) { return in.input == key.input; }))
+            continue;
+
         const auto* resource = Image(InParameters, key.resource);
 
         if (resource == nullptr)

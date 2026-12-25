@@ -58,6 +58,8 @@ class MlDnFeature : public virtual IFeature
     };
 
     static std::span<const InputKey> InputKeys();
+    // Whether this frame takes the entry (some depend on the game or on what else it sends)
+    static bool UseInput(const InputKey& key, const NVSDK_NGX_Parameter* p);
     static const char* InputName(uint32_t input);
 
     // Games publish some numbers as unsigned int, some as int, some as float

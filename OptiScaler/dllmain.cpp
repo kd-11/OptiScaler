@@ -1445,6 +1445,9 @@ static void printQuirks(flag_set<GameQuirk>& quirks)
     if (quirks & GameQuirk::ExtendedSearch)
         stringQuirks.push_back("Extended DLL search");
 
+    if (quirks & GameQuirk::ParticleLayerOverlay)
+        stringQuirks.push_back("MLDN: the particle layer is an overlay");
+
     state->detectedQuirks.append_range(stringQuirks);
     for (auto& stringQuirk : stringQuirks)
         spdlog::info("Quirk: {}", stringQuirk);
