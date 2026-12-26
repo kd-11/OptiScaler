@@ -52,6 +52,7 @@
 #include <misc/IdentifyGpu.h>
 #include <misc/CrashDumps.h>
 #include <sha1/sha1.hpp>
+#include <mldn/MlDnGameHooks.h>
 
 static std::vector<HMODULE> _asiHandles;
 static std::vector<std::filesystem::directory_entry> _lateLoadingEntries;
@@ -2110,6 +2111,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         if (o_ExeEntry == nullptr)
             CreateThread(nullptr, 0, getGpuInfo, GetDllNameWModule(&dx12NamesW), 0, nullptr);
 
+        // MLDN's game hooks: this game's onLoad (its own thread)
+        MlDnHooks::Start();
+
 #ifndef _DEBUG
         if (Config::Instance()->LogLevel.value_or_default() == 0 && Config::Instance()->LogToFile.value_or_default())
         {
@@ -2140,6 +2144,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
     case DLL_PROCESS_DETACH:
         State::Instance().isShuttingDown = true;
+        MlDnHooks::Stop(); // MLDN's game hooks: this game's onExit, the command lists' vtables back as they were
 
         // Unhooking and cleaning stuff causing issues during shutdown.
         // Disabled for now to check if it cause any issues

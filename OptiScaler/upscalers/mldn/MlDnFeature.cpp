@@ -5,6 +5,7 @@
 #include <State.h>
 #include <misc/IdentifyGpu.h>
 #include <mldn/MlDnSettings.h>
+#include <mldn/MlDnGameHooks.h>
 
 #include <algorithm>
 #include <cstring>
@@ -65,6 +66,11 @@ bool MlDnFeature::DlssAvailable(const LUID* adapter, std::string* reason)
 #define MLDN_NGX_ColorBeforeParticles "DLSSD.ColorBeforeParticles"
 
 static const MlDnFeature::InputKey inputKeys[] = {
+#ifdef MLDN_CAPTURE
+    // Capture builds: the game hooks' debug view, their snapshot in place of the colour (same size and subrect)
+    { MLDN_INPUT_COLOR, MlDnHooks::kShowKey, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+      NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
+#endif
     { MLDN_INPUT_COLOR, NVSDK_NGX_Parameter_Color, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
       NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
     { MLDN_INPUT_DIFFUSE_ALBEDO, MLDN_NGX_DiffuseAlbedo, MLDN_NGX_DiffuseAlbedo_Base_X, MLDN_NGX_DiffuseAlbedo_Base_Y },
@@ -97,6 +103,10 @@ static const MlDnFeature::InputKey inputKeys[] = {
       NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
     { MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY, MLDN_NGX_ColorBeforeTransparency,
       NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
+    // The game hooks' copy of the colour before the transparent passes (mldn/MlDnGameHooks), for a game that sends no
+    // transparency guide: the same texture as the colour, the same subrect
+    { MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY, MlDnHooks::kSnapshotKey, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+      NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
 };
 
 std::span<const MlDnFeature::InputKey> MlDnFeature::InputKeys() { return inputKeys; }
@@ -114,6 +124,13 @@ bool MlDnFeature::UseInput(const InputKey& key, const NVSDK_NGX_Parameter* p)
 
     if (key.resource == std::string_view(MLDN_NGX_ColorBeforeParticles))
         return State::Instance().gameQuirks[GameQuirk::ParticleLayerOverlay];
+
+    // the game hooks' guide only stands in for one the game doesn't send (a layer of its own goes over the result)
+    if (key.resource == std::string_view(MlDnHooks::kSnapshotKey))
+        return !(HasResource(p, NVSDK_NGX_Parameter_DLSS_TransparencyLayer) &&
+                 !HasResource(p, NVSDK_NGX_Parameter_DLSS_TransparencyLayerOpacity)) &&
+               !(State::Instance().gameQuirks[GameQuirk::ParticleLayerOverlay] &&
+                 HasResource(p, MLDN_NGX_ColorBeforeParticles));
 
     return true;
 }

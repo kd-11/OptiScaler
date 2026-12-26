@@ -6,6 +6,7 @@
 
 #include "CommandListFence.h"
 #include "MlDnNgxKeys.h"
+#include "MlDnGameHooks.h"
 
 #include <Config.h>
 #include <Util.h>
@@ -91,6 +92,8 @@ constexpr InputKey kInputs[] = {
     { "specular_mvec", NVSDK_NGX_Parameter_GBuffer_SpecularMvec, false },
     { "color_before_particles", NVSDK_NGX_Parameter_DLSSD_ColorBeforeParticles, false },
     { "color_before_transparency", NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency, false },
+    // the game hooks' copy of the colour before the transparent passes (OptiScaler's, not the game's)
+    { "hook_before_transparency", MlDnHooks::kSnapshotKey, false },
     { "exposure", NVSDK_NGX_Parameter_ExposureTexture, false },
     // DLSSD post-effect guides and before/after colour pairs (nvsdk_ngx_defs_dlssd.h): a title may hand RR colour
     // with effects already applied and tell it where (Pragmata's menu is shot with heavy depth of field).

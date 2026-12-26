@@ -235,6 +235,7 @@ class MenuCommon
     static void RenderRRDlssSettings(RenderMenuContext& ctx);
     static void RenderRRMldnSettings(RenderMenuContext& ctx);
     static void RenderRRTunables(RenderMenuContext& ctx);
+    static void RenderRRGameHooks(RenderMenuContext& ctx);
 #ifdef MLDN_CAPTURE
     static void RenderRRDeveloperTools(RenderMenuContext& ctx);
 #endif

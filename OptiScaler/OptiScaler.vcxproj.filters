@@ -638,6 +638,12 @@
     <ClInclude Include="mldn\MlDnCapture.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="mldn\MlDnGameHooks.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mldn\MlDnHookSubtract_cs.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="mldn\MlDnSettings.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -1602,6 +1608,12 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="mldn\MlDnCapture.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="mldn\MlDnGameHooks.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="mldn\MlDnGameHooksDx12.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="mldn\MlDnSettings.cpp">

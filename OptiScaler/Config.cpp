@@ -464,6 +464,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (auto setting = readFloat("MLDN", "Sharpness"); setting.has_value())
                 MLDNSharpness.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
 
+            MLDNGameHooks.set_from_config(readBool("MLDN", "GameHooks"));
+            MLDNAutoDetectGuides.set_from_config(readBool("MLDN", "AutoDetectGuides"));
+
 #ifdef MLDN_CAPTURE
             MLDNExternalModels.set_from_config(readString("MLDN", "ExternalModels"));
             MLDNCaptureDir.set_from_config(readString("MLDN", "CaptureDir"));
@@ -1797,6 +1800,9 @@ bool Config::SaveIni()
 
         ini.SetValue("MLDN", "DlssPreset", GetIntValue(Instance()->MLDNDlssPreset.value_for_config()).c_str());
         ini.SetValue("MLDN", "Sharpness", GetFloatValue(Instance()->MLDNSharpness.value_for_config()).c_str());
+        ini.SetValue("MLDN", "GameHooks", GetBoolValue(Instance()->MLDNGameHooks.value_for_config()).c_str());
+        ini.SetValue("MLDN", "AutoDetectGuides",
+                     GetBoolValue(Instance()->MLDNAutoDetectGuides.value_for_config()).c_str());
 
 #ifdef MLDN_CAPTURE
         // Capture builds only; a release build leaves these keys as it found them

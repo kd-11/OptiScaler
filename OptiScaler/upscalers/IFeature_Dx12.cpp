@@ -6,6 +6,7 @@
 #include "IFeature_Dx12.h"
 #include "State.h"
 #include <misc/DeferredRelease.h>
+#include <mldn/MlDnGameHooks.h>
 
 #ifdef MLDN_CAPTURE
 // Features can nest (one evaluating another inside its own evaluation): only the outermost one is captured
@@ -298,6 +299,18 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
     // Upscaler will write to the first active shader, or just output
     InParameters->Set(NVSDK_NGX_Parameter_Output, currentTarget);
+
+    // MLDN's game hooks: the colour before the game's transparent passes for its Ray Reconstruction request, when the
+    // game sends none (read by MLDN; capture builds record it with DLSS too)
+    if (const Upscaler type = GetUpscalerType(); type == Upscaler::MLDN || type == Upscaler::DLSSD)
+    {
+#ifdef MLDN_CAPTURE
+        const bool use = true;
+#else
+        const bool use = type == Upscaler::MLDN;
+#endif
+        MlDnHooks::OnEvaluateDlssd(*InParameters, InCommandList, use);
+    }
 
 #ifdef MLDN_CAPTURE
     // Capture builds: the game's inputs as they arrive, in the states NGX requires. The frame's job closes at the end

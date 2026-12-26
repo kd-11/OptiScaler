@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "D3D12_Hooks.h"
 #include "Sampler_Overrides.h"
+#include <mldn/MlDnGameHooks.h>
 
 #include <Util.h>
 #include <Config.h>
@@ -2506,6 +2507,11 @@ static void HookToDevice(ID3D12Device* InDevice)
         }
     }
 
+    // MLDN's game hooks: the tracking hooks of the guide detection, when it is on (read here once: turned on later =
+    // a restart)
+    if (MlDnHooks::SnapshotSetting())
+        MlDnHooks::InstallDx12(InDevice);
+
     if (State::Instance().activeFgOutput == FGOutput::DLSSG && !State::Instance().creatingD3DDevice &&
         StreamlineProxy::LoadStreamline())
     {
@@ -2516,6 +2522,9 @@ static void HookToDevice(ID3D12Device* InDevice)
 static void UnhookDevice()
 {
     LOG_FUNC();
+
+    // attached after the hooks below, taken out before them
+    MlDnHooks::UninstallDx12();
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -2610,6 +2619,9 @@ void D3D12Hooks::Unhook()
 {
     if (o_D3D12CreateDevice == nullptr)
         return;
+
+    // attached after the hooks below, taken out before them
+    MlDnHooks::UninstallDx12();
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());

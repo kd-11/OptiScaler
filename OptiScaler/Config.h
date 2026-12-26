@@ -350,6 +350,10 @@ class Config
     CustomOptional<RRUpscaler> MLDNUpscaler { RRUpscaler::Auto };
     CustomOptional<uint32_t> MLDNDlssPreset { 11 }; // the DLSS upscaler's render preset, 11 = K
     CustomOptional<float> MLDNSharpness { 0.5f };   // FSR's own sharpening, OptiScaler's RCAS after DLSS / the display stage
+    // Game hooks (mldn/MlDnGameHooks): the parent switch, and its detection of the guides a game doesn't send (unset = on
+    // in the games whose hook sets say so). The tracking hooks go in at device creation: turned on later = a restart
+    CustomOptional<bool> MLDNGameHooks { true };
+    CustomOptional<bool, NoDefault> MLDNAutoDetectGuides;
     // The tunables a player changed are in [MLDN.Settings] (mldn/MlDnSettings)
 #ifdef MLDN_CAPTURE
     // Capture builds only (mldn/MlDnCapture.h): model blobs registered at load while developer tools are on (paths

@@ -16,6 +16,7 @@
 #include <upscalers/mldn/MlDnFeature_Dx12.h>
 #include <mldn/MlDnSettings.h>
 #include <mldn/MlDnCapture.h>
+#include <mldn/MlDnGameHooks.h>
 #ifdef MLDN_CAPTURE
 #include <developer/nr_mldn_developer.h> // capture builds: model blobs' status (the developer build of nr_mldn.dll)
 #endif
@@ -5242,6 +5243,73 @@ void MenuCommon::RenderRRTunables(RenderMenuContext& ctx)
 
     ImGui::EndDisabled();
     ShowTooltip("Back to the model's defaults.\nSave writes the changed values to the ini ([MLDN.Settings])");
+}
+
+// Game hooks: OptiScaler's per-game logic in the game's own rendering (D3D12), and under it the detection of the
+// guides a game doesn't send
+void MenuCommon::RenderRRGameHooks(RenderMenuContext& ctx)
+{
+    auto config = ctx.config;
+
+    SectionTitle("Game hooks");
+
+    bool hooks = config->MLDNGameHooks.value_or_default();
+
+    if (ImGui::Checkbox("Game hooks", &hooks))
+        config->MLDNGameHooks = hooks;
+
+    ShowTooltip("OptiScaler's fixes in the game's own rendering, written for each game.\n"
+                "Turning them off stops them at once, restarting the game removes them completely");
+
+    if (hooks)
+    {
+        ImGui::Indent();
+
+        bool guides = MlDnHooks::SnapshotSetting();
+
+        if (ImGui::Checkbox("Auto-detect missing guides", &guides))
+            config->MLDNAutoDetectGuides = guides;
+
+        ShowTooltip("Finds the image as it was before the game's transparent effects (glass, water, particles,\n"
+                    "holograms) when the game doesn't send it, so MLDN denoises beneath them and puts them back on top");
+
+        ImGui::TextDisabled("Small impact on performance");
+
+        ImGui::Unindent();
+    }
+
+    // The tracking hooks go in at the game's start
+    if (MlDnHooks::SnapshotSetting() && !MlDnHooks::Live())
+        ImGui::TextColored(StatusWarn(), "Restart the game to apply");
+    else if (!MlDnHooks::SnapshotSetting() && MlDnHooks::Live())
+        ImGui::TextDisabled("Off now, restart the game to remove the hooks completely");
+
+#ifdef MLDN_CAPTURE
+    // Capture builds: what the hooks did last frame, a trace / dump of one frame, the snapshot in place of the colour
+    ImGui::Spacing();
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", MlDnHooks::SnapshotStatus().c_str());
+    ImGui::PopTextWrapPos();
+
+    if (ImGui::Button("Trace one frame"))
+        MlDnHooks::RequestTrace();
+
+    ShowTooltip("The events on RR's colour in one frame, written to mldn_snapshot_trace_N.txt beside OptiScaler");
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(MlDnHooks::DumpBusy());
+
+    if (ImGui::Button("Dump one frame"))
+        MlDnHooks::RequestDump();
+
+    ImGui::EndDisabled();
+    ShowTooltip("Every texture of RR's colour's size in one frame, as each pass finishes, into mldn_snapshot_dump_N");
+
+    if (bool show = MlDnHooks::ShowSnapshot(); ImGui::Checkbox("Show the snapshot", &show))
+        MlDnHooks::SetShowSnapshot(show);
+
+    ShowTooltip("The snapshot handed to MLDN in place of the colour (not saved)");
+#endif
 }
 
 #ifdef MLDN_CAPTURE
@@ -10849,6 +10917,8 @@ const MenuCommon::MenuBox* MenuCommon::GetMenuBoxes(size_t& count)
           [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature)) RenderCard(c, RenderRRMldnSettings); } },
         { "rr_tunables", "Denoising", "Tunables",
           [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature) && c.config->RRShowAdvanced.value_or_default()) RenderCard(c, RenderRRTunables); } },
+        { "rr_hooks", "Denoising", "Game hooks",
+          [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature) && c.config->RRShowAdvanced.value_or_default() && RRApi(c.state) == DX12) RenderCard(c, RenderRRGameHooks); } },
 #ifdef MLDN_CAPTURE
         { "rr_dev", "Denoising", "Developer tools",
           [](RenderMenuContext& c) { if (MlDnSdk::Api() != nullptr && c.config->RRShowAdvanced.value_or_default()) RenderCard(c, RenderRRDeveloperTools); } },
