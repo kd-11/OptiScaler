@@ -790,6 +790,17 @@ bool MlDnFeature::Dispatch(const MlDnFrameDesc& frame, MlDnDispatchResult& resul
     }
 
     UpdateStatus(result.upscaler);
+
+    // Every frame: buffers come and go with the resolution, the settings and the model. Read here because the context
+    // belongs to the render thread
+    uint64_t memory = 0;
+
+    if (sdk->GetMemoryUsage(_context, &memory) >= MLDN_SUCCESS)
+    {
+        std::scoped_lock lock(_statusMutex);
+        _status.memory = memory;
+    }
+
     return true;
 }
 

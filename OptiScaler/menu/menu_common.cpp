@@ -5002,6 +5002,13 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
         ImGui::SameLine();
         ImGui::TextDisabled("(asked: %s)", RRUpscalerName(asked));
 
+        if (status.memory > 0)
+        {
+            ImGui::Text("GPU memory: %.0f MiB", (double) status.memory / (1024.0 * 1024.0));
+            ShowTooltip("What MLDN itself holds, it grows with the render resolution.\n"
+                        "The upscaler's own memory (FSR, DLSS) is not included");
+        }
+
         if (!status.derived.empty())
         {
             ImGui::TextDisabled("Derived: %s", status.derived.c_str());

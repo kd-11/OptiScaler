@@ -44,6 +44,7 @@ class MlDnFeature : public virtual IFeature
         std::string note;     // why something the menu asks for isn't what runs, empty when it is
         uint32_t ran = MLDN_UPSCALER_AUTO; // MlDnUpscaler of the last frame, NONE = DLSS upscaled
         bool displayStage = false;         // the model has its own display stage
+        uint64_t memory = 0; // bytes of GPU memory MLDN holds, without the upscaler's own. 0 before the first frame
     };
 
     Status GetStatus() const;
