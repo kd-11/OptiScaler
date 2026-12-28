@@ -3887,8 +3887,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
         if (ImGui::Button("Denoising tab"))
             requestedMenuTab = "Denoising";
 
-        ShowTooltip("The game runs Ray Reconstruction, which denoises and upscales in one.\n"
-                    "Its backend and settings are in the Denoising tab");
+        ShowTooltip("Ray Reconstruction already upscales the image, its settings are in the Denoising tab");
         return;
     }
 
@@ -4549,7 +4548,7 @@ static bool RRMldnShown(const State& state, IFeature* feature)
     return RRBackends::Resolve(RRApi(state)) == RRBackend::MLDN;
 }
 
-// Show advanced settings: the Tunables box while MLDN is shown, and in capture builds the Developer tools box whenever
+// Show advanced settings: the Advanced settings box while MLDN is shown, and in capture builds the Developer tools box whenever
 // nr_mldn.dll is loaded (capture covers DLSS Ray Reconstruction too)
 static bool RRAdvancedOffered(const State& state, IFeature* feature)
 {
@@ -4601,7 +4600,7 @@ void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
     std::vector<MenuOption<RRBackend>> options;
     options.push_back({ RRBackend::Auto,
                         StrFmt("Auto (%s)", resolved == RRBackend::Auto ? "none" : RRBackends::Name(resolved)),
-                        "DLSS if available, else MLDN" });
+                        "Best choice for your GPU" });
 
     for (const auto backend : { RRBackend::DLSS, RRBackend::MLDN })
     {
@@ -4615,8 +4614,8 @@ void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
     PopulateCombo("Backend", config->RRBackend, options);
     ImGui::PopItemWidth();
 
-    ShowTooltip("Who serves the game's Ray Reconstruction, it denoises and upscales in one.\n"
-                "Kept apart from the upscaler, an unavailable choice falls back to the other backend");
+    ShowTooltip("Cleans up grainy lighting and reflections.\n"
+                "Affects both image quality and performance");
 
     // Only the Ray Reconstruction handles are recreated, and only when what they resolve to changes
     if (RRBackends::Resolve(api) != resolved)
@@ -4632,7 +4631,7 @@ void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
             MARK_RR_BACKENDS_CHANGED();
         }
 
-        ShowTooltip("MLDN couldn't start, OptiScaler's own Ray Reconstruction serves until it's retried");
+        ShowTooltip("MLDN couldn't start, click to try again");
     }
 
     // DLSS: what OptiScaler's own Ray Reconstruction runs on (NVIDIA's DLSSD, a custom one or a regular upscaler)
@@ -4643,8 +4642,8 @@ void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
                               "Runs on##RRUpscalerCombo");
         ImGui::PopItemWidth();
 
-        ShowTooltip("What OptiScaler's own Ray Reconstruction runs on: NVIDIA's DLSSD, a custom one, or a regular\n"
-                    "upscaler when allowed (it doesn't denoise)");
+        ShowTooltip("DLSSD gives the cleanest image.\n"
+                    "Regular upscalers can run faster, but leave it grainy");
     }
 
     if (IsRRFeature(currentFeature) && currentFeature->IsInited())
@@ -4731,7 +4730,7 @@ void MenuCommon::RenderRRBackendSettings(RenderMenuContext& ctx)
 #ifdef MLDN_CAPTURE
         ShowTooltip("MLDN's tunables and the developer tools.\nChanged tunables apply whether they are shown or not");
 #else
-        ShowTooltip("MLDN's tunables.\nChanged tunables apply whether they are shown or not");
+        ShowTooltip("Extra options to balance image quality and performance");
 #endif
     }
 }
@@ -4838,7 +4837,7 @@ static const char* RRUpscalerName(RRUpscaler upscaler)
         return "DLSS";
 
     case RRUpscaler::Display:
-        return "MLDN display stage";
+        return "MLDN upscaler";
 
     default:
         return "Auto";
@@ -4897,12 +4896,12 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
 
         if (fastest != nullptr && best != nullptr && fastest != best)
         {
-            add(fastest, MlDnSdk::kModelAutoPerformance, fastest->name + " (performance)", "The faster model");
-            add(best, MlDnSdk::kModelAutoQuality, best->name + " (quality)", "The best looking model");
+            add(fastest, MlDnSdk::kModelAutoPerformance, fastest->name + " (performance)", "Runs faster, with a little less detail");
+            add(best, MlDnSdk::kModelAutoQuality, best->name + " (quality)", "Best image, lower performance");
         }
 
         // One model, or a DLL without the automatic choices: the default
-        add(newest, MlDnSdk::kModelAuto, newest != nullptr ? newest->name : std::string(), "The newest model");
+        add(newest, MlDnSdk::kModelAuto, newest != nullptr ? newest->name : std::string(), "Recommended");
 
 #ifdef MLDN_CAPTURE
         for (const auto& model : models)
@@ -4920,7 +4919,7 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
 
         // A version from the ini that no entry above runs
         if (configured != nullptr)
-            add(configured, MlDnSdk::VersionString(configured->id.version), configured->name, "Set in the ini");
+            add(configured, MlDnSdk::VersionString(configured->id.version), configured->name, "Chosen in the settings file");
 
         // The entry that runs the configured model; the config only changes when another one is picked
         std::string shown = modelCode;
@@ -4937,8 +4936,7 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
         if (picked != shown)
             config->MLDNModel = picked;
 
-        ShowTooltip("Which MLDN model denoises: performance is the faster one, quality the best looking.\n"
-                    "Switching drops the denoiser's history, it builds up again over a few frames");
+        ShowTooltip("Quality looks best, performance runs faster");
     }
 
     // Upscaler
@@ -4956,28 +4954,29 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
                             : configured != nullptr && (configured->capabilities & MLDN_MODEL_CAP_DISPLAY_STAGE) != 0;
 
         std::vector<MenuOption<RRUpscaler>> options;
-        options.push_back({ RRUpscaler::Auto, dlss ? "Auto (DLSS)" : "Auto (FSR)", "DLSS on NVIDIA, else the newest FSR" });
-        options.push_back({ RRUpscaler::FSR4, "FSR 4", "FSR 4 where the GPU runs it, else the newest FSR available" });
-        options.push_back({ RRUpscaler::FSR3, "FSR 3", "FSR 3.1" });
+        options.push_back({ RRUpscaler::Auto, dlss ? "Auto (DLSS)" : "Auto (FSR)", "Best choice for your GPU" });
+        options.push_back({ RRUpscaler::FSR4, "FSR 4", "Sharper and steadier image, lower performance" });
+        options.push_back({ RRUpscaler::FSR3, "FSR 3", "Runs faster, less sharp and steady" });
 
-        MenuOption<RRUpscaler> dlssOption { RRUpscaler::DLSS, "DLSS", "NVIDIA's DLSS upscales the denoised image" };
+        MenuOption<RRUpscaler> dlssOption { RRUpscaler::DLSS, "DLSS", "Sharp and steady image on NVIDIA GPUs" };
         dlssOption.set_disabled(!dlss, dlssWhy);
         options.push_back(dlssOption);
 
-        MenuOption<RRUpscaler> displayOption { RRUpscaler::Display, "MLDN display stage",
-                                               "MLDN's own upscaler, no FSR or DLSS.\n"
-                                               "Faster, good for simpler scenes" };
+        MenuOption<RRUpscaler> displayOption { RRUpscaler::Display, "MLDN upscaler",
+                                               "Runs faster, best for simpler scenes" };
         displayOption.set_hidden(!displayStage && asked != RRUpscaler::Display);
         options.push_back(displayOption);
 
         PopulateCombo("Upscaler", config->MLDNUpscaler, options);
-        ShowTooltip("What upscales the denoised image to the output resolution");
+        ShowTooltip("Enlarges the image to fit your screen.\n"
+                    "Better looking options can cost more performance");
     }
 
     if (asked == RRUpscaler::DLSS || (asked == RRUpscaler::Auto && dlss))
     {
         AddDLSSRenderPreset("DLSS Preset", &config->MLDNDlssPreset);
-        ShowTooltip("The render preset DLSS upscales with, a change restarts DLSS");
+        ShowTooltip("Changes the look of DLSS.\n"
+                    "Better looking presets can cost more performance");
     }
 
     // One sharpness for every upscaler
@@ -4986,9 +4985,8 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
     if (ImGui::SliderFloat("Sharpness", &sharpness, 0.0f, 1.0f, "%.2f"))
         config->MLDNSharpness = sharpness;
 
-    ShowTooltip("Sharpening after the upscale, 0 = off.\n"
-                "FSR uses its own sharpening, DLSS and the display stage OptiScaler's RCAS\n"
-                "(its method is in the Upscaling tab's Sharpness box)");
+    ShowTooltip("Makes the image crisper, too much can look grainy.\n"
+                "Almost no performance cost");
 
     ImGui::PopItemWidth();
     ImGui::Spacing();
@@ -5005,15 +5003,16 @@ void MenuCommon::RenderRRMldnSettings(RenderMenuContext& ctx)
         if (status.memory > 0)
         {
             ImGui::Text("GPU memory: %.0f MiB", (double) status.memory / (1024.0 * 1024.0));
-            ShowTooltip("What MLDN itself holds, it grows with the render resolution.\n"
-                        "The upscaler's own memory (FSR, DLSS) is not included");
+            ShowTooltip("Video memory used by MLDN, lower resolutions use less");
         }
 
+#ifdef MLDN_CAPTURE
         if (!status.derived.empty())
         {
             ImGui::TextDisabled("Derived: %s", status.derived.c_str());
             ShowTooltip("The game doesn't send these, MLDN works them out from its other inputs");
         }
+#endif
 
         if (!status.note.empty())
             ImGui::TextColored(StatusWarn(), "%s", status.note.c_str());
@@ -5077,16 +5076,16 @@ void MenuCommon::RenderRRTunables(RenderMenuContext& ctx)
     auto* mldn = ActiveMldn(ctx.currentFeature);
     const auto saved = MlDnSettings::All();
 
-    SectionTitle("Tunables");
+    SectionTitle("Advanced settings");
 
     ImGui::PushTextWrapPos(0.0f);
 
     if (mldn == nullptr)
     {
-        ImGui::TextDisabled("The model's tunables are listed while MLDN runs");
+        ImGui::TextDisabled("These settings show up once MLDN is running");
 
         if (!saved.empty())
-            ImGui::TextDisabled("%zu changed value(s) saved", saved.size());
+            ImGui::TextDisabled("%zu changed setting(s) saved", saved.size());
 
         ImGui::PopTextWrapPos();
         return;
@@ -5096,10 +5095,10 @@ void MenuCommon::RenderRRTunables(RenderMenuContext& ctx)
 
     if (status.tunables.empty())
     {
-        ImGui::Text("%s runs its defaults (no tunables)", status.model.c_str());
+        ImGui::Text("%s has no extra settings", status.model.c_str());
 
         if (!saved.empty())
-            ImGui::TextDisabled("%zu saved value(s) are kept for the models that expose them", saved.size());
+            ImGui::TextDisabled("%zu saved setting(s) kept for other models", saved.size());
 
         ImGui::PopTextWrapPos();
         return;
@@ -5177,10 +5176,10 @@ void MenuCommon::RenderRRTunables(RenderMenuContext& ctx)
         tip += (tip.empty() ? "" : "\n") + std::string("Default: ") + TunableValueText(setting, setting.defaultValue);
 
         if ((setting.flags & MLDN_SETTING_FLAG_RESETS_HISTORY) != 0)
-            tip += "\nA change restarts the denoiser's history";
+            tip += "\nThe image may look grainy for a moment after a change";
 
         if ((setting.flags & MLDN_SETTING_FLAG_REQUIRES_RECREATE) != 0)
-            tip += "\nApplies when MLDN restarts";
+            tip += "\nApplies the next time MLDN starts";
 
         ShowTooltip(tip.c_str());
 
@@ -5249,7 +5248,7 @@ void MenuCommon::RenderRRTunables(RenderMenuContext& ctx)
         MlDnSettings::ErasePrefix(family);
 
     ImGui::EndDisabled();
-    ShowTooltip("Back to the model's defaults.\nSave writes the changed values to the ini ([MLDN.Settings])");
+    ShowTooltip("Back to the recommended settings");
 }
 
 // Game hooks: OptiScaler's per-game logic in the game's own rendering (D3D12), and under it the detection of the
@@ -5265,20 +5264,19 @@ void MenuCommon::RenderRRGameHooks(RenderMenuContext& ctx)
     if (ImGui::Checkbox("Game hooks", &hooks))
         config->MLDNGameHooks = hooks;
 
-    ShowTooltip("OptiScaler's fixes in the game's own rendering, written for each game.\n"
-                "Turning them off stops them at once, restarting the game removes them completely");
+    ShowTooltip("Fixes made for specific games, for a better image.\n"
+                "Small performance cost");
 
     if (hooks)
     {
         ImGui::Indent();
 
-        bool guides = MlDnHooks::SnapshotSetting();
+        bool guides = MlDnHooks::GuidesSetting();
 
         if (ImGui::Checkbox("Auto-detect missing guides", &guides))
             config->MLDNAutoDetectGuides = guides;
 
-        ShowTooltip("Finds the image as it was before the game's transparent effects (glass, water, particles,\n"
-                    "holograms) when the game doesn't send it, so MLDN denoises beneath them and puts them back on top");
+        ShowTooltip("Detects useful guides that a game may already have but did not forward to DLSS");
 
         ImGui::TextDisabled("Small impact on performance");
 
@@ -5332,7 +5330,7 @@ void MenuCommon::RenderRRDeveloperTools(RenderMenuContext& ctx)
         ImGui::Checkbox("Show developer tools", &developer))
         config->RRDeveloperTools = developer;
 
-    ShowTooltip("The models' tuning and debug keys in Tunables, the switch key, model blobs and capture.\n"
+    ShowTooltip("The models' tuning and debug keys in Advanced settings, the switch key, model blobs and capture.\n"
                 "MLDN takes model blobs only when this is on as the game starts (Save, then restart)");
 
     if (!config->RRDeveloperTools.value_or_default())
@@ -10922,7 +10920,7 @@ const MenuCommon::MenuBox* MenuCommon::GetMenuBoxes(size_t& count)
           [](RenderMenuContext& c) { if (RRDlssShown(c.state, c.currentFeature)) RenderCard(c, RenderRRDlssSettings); } },
         { "rr_mldn", "Denoising", "MLDN",
           [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature)) RenderCard(c, RenderRRMldnSettings); } },
-        { "rr_tunables", "Denoising", "Tunables",
+        { "rr_tunables", "Denoising", "Advanced settings",
           [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature) && c.config->RRShowAdvanced.value_or_default()) RenderCard(c, RenderRRTunables); } },
         { "rr_hooks", "Denoising", "Game hooks",
           [](RenderMenuContext& c) { if (RRMldnShown(c.state, c.currentFeature) && c.config->RRShowAdvanced.value_or_default() && RRApi(c.state) == DX12) RenderCard(c, RenderRRGameHooks); } },

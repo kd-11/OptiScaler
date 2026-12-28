@@ -6,9 +6,10 @@
 // draws are see-through, the colour's habits), written from that game's frames.
 //
 // The settings: "Game hooks" ([MLDN] GameHooks) is the parent switch, off = no hook does anything; "Auto-detect missing
-// guides" ([MLDN] AutoDetectGuides) is its child, on by default in the games whose hook sets say so. The tracking hooks
-// go in at device creation: turned on later = a restart; turned off later = at once, the hooks passing every call
-// through (nothing recorded, no guide to MLDN) until a restart takes them out.
+// guides" ([MLDN] AutoDetectGuides) is its child. Both are on by default: only a game whose hook set detects guides gets
+// the tracking hooks, every other game is left alone. The tracking hooks go in at device creation: turned on later = a
+// restart; turned off later = at once, the hooks passing every call through (nothing recorded, no guide to MLDN) until a
+// restart takes them out.
 //
 // The rule (D3D12): watch the textures RR received as colour (up to eight, one snapshot texture each). The snapshot is
 // the colour just before the first see-through draw into it (blending on, or the game's hook set says so) after its last
@@ -35,7 +36,7 @@ enum class Target : uint8_t
 
 enum Flags : uint32_t
 {
-    kSnapshotBeforeTransparency = 1u << 0,   // guide detection on by default in this game
+    kSnapshotBeforeTransparency = 1u << 0,   // this hook set detects the guide its game doesn't send
 };
 
 // This game's hook set's flags for a target (0 without one).
@@ -50,7 +51,8 @@ void Stop();
 
 // ---- The settings as applied
 bool GameHooksSetting();   // the parent switch
-bool SnapshotSetting();    // guide detection: on under game hooks (the ini / menu value, else the hook set's default)
+bool GuidesSetting();      // guide detection, as the menu shows it: on under game hooks unless turned off
+bool SnapshotSetting();    // guide detection in this game: the setting on, and a hook set that detects guides
 
 // ---- D3D12: the tracking hooks (MlDnGameHooksDx12.cpp), put in at device creation when SnapshotSetting() holds
 void InstallDx12(ID3D12Device* device);

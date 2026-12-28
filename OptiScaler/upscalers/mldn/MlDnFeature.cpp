@@ -35,7 +35,7 @@ bool MlDnFeature::DlssAvailable(const LUID* adapter, std::string* reason)
     if (!capable)
         why = "Needs an NVIDIA RTX GPU";
     else if (!Config::Instance()->DLSSEnabled.value_or_default())
-        why = "DLSS is disabled ([DLSS] Enabled)";
+        why = "DLSS is turned off in OptiScaler";
     else if (!State::Instance().NVNGX_DLSS_Path.has_value())
         why = "nvngx_dlss.dll not found";
 
@@ -740,12 +740,12 @@ void MlDnFeature::ApplySettings(void* commandList)
         add("DLSS could not start (see the log), FSR upscales");
 
     if ((asked == RRUpscaler::FSR4 || asked == RRUpscaler::FSR3) && _ran == MLDN_UPSCALER_MLDN_DISPLAY)
-        add("FSR isn't available here, MLDN's display stage upscales");
+        add("FSR isn't available here, the MLDN upscaler runs instead");
 
     std::scoped_lock lock(_statusMutex);
 
     if (asked == RRUpscaler::Display && !_status.displayStage)
-        add("This model has no display stage");
+        add("This model has no upscaler of its own");
 
     _status.note = note;
 }
@@ -816,7 +816,7 @@ void MlDnFeature::UpdateStatus(uint32_t ran)
         break;
 
     case MLDN_UPSCALER_MLDN_DISPLAY:
-        name = "MLDN's display stage";
+        name = "the MLDN upscaler";
         break;
 
     default:

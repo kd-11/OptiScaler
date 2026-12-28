@@ -62,7 +62,7 @@ struct OutputInfo
     // MLDN only (empty model = not MLDN)
     std::string model; // "MLDN v7 7.0.0"
     std::string build; // the model's build name (MlDnModelInfo::build)
-    std::string upscaler;  // what upscaled: "FSR 3.1.5", "DLSS 310.4.0 (preset K)", "MLDN's display stage"
+    std::string upscaler;  // what upscaled: "FSR 3.1.5", "DLSS 310.4.0 (preset K)", "the MLDN upscaler"
     std::vector<std::pair<std::string, double>> settings; // every setting the context holds, sdk.* included
 
     // OptiScaler's passes after the backend

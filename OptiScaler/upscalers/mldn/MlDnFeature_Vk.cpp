@@ -83,7 +83,7 @@ bool MlDnFeatureVk::DlssUpscalingAvailable(VkPhysicalDevice physicalDevice, std:
     if (id.deviceLUIDValid != VK_TRUE)
     {
         if (reason != nullptr)
-            *reason = "The GPU reports no LUID";
+            *reason = "Not available on this GPU";
 
         return false;
     }

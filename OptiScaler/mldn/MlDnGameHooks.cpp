@@ -71,7 +71,7 @@ DrawRole BlendState(const DrawFacts& d)   // blended draws see-through, the othe
 struct HookSet
 {
     Target target;
-    uint32_t flags;     // Flags (the header): the hooks on by default; the bridge's reading of the game's inputs
+    uint32_t flags;     // Flags (the header): what the set does; the bridge's reading of the game's inputs
     const char* name;   // the status line
     // A draw into the colour (null: BlendState). why: set when the game's logic decides otherwise than the blend state
     // (the trace, the status's counts).
@@ -160,12 +160,15 @@ constexpr HookSet kRe9Dlssd { Target::Dlssd, kSnapshotBeforeTransparency,
                               &Re9Draw, false, false, false, false, true };
 
 // Cyberpunk 2077, DLSSD: it sends its particle / fog layer itself (ColorBeforeParticles, blended over the result).
-// Guide detection off by default (turned on by hand: blended draws).
+// Nothing to detect.
 constexpr HookSet kCyberpunkDlssd { Target::Dlssd, 0, "Cyberpunk 2077, DLSSD -- blended draws", nullptr, false, false };
 
-// A game not in the table, the hooks turned on by hand: blended draws, adoption, the copy source followed.
+#ifdef MLDN_CAPTURE
+// Capture builds: a game not in the table, the hooks turned on by hand (to write its set from): blended draws, adoption,
+// the copy source followed.
 constexpr HookSet kOtherDlssd { Target::Dlssd, 0, "no hook set for this game, DLSSD -- blended draws", nullptr, true,
                                 true };
+#endif
 
 // ---- The table. Exe names lowercase; every field but exes optional; sets: the game's hook sets, one per target.
 struct Entry
@@ -204,6 +207,20 @@ const HookSet* SetFor(Target target)
         for (const HookSet* s : e->sets)
             if (s != nullptr && s->target == target)
                 return s;
+    return nullptr;
+}
+
+// The hook set guide detection runs for a target (null: none, nothing is hooked): the game's own, where it detects guides.
+const HookSet* DetectingSet(Target target)
+{
+    const HookSet* s = SetFor(target);
+    if (s != nullptr && (s->flags & kSnapshotBeforeTransparency) != 0)
+        return s;
+#ifdef MLDN_CAPTURE
+    // Capture builds: any other game too once the setting is given as on (the ini, or the menu's box off and on again)
+    if (Config::Instance()->MLDNAutoDetectGuides.has_value())
+        return s != nullptr ? s : &kOtherDlssd;
+#endif
     return nullptr;
 }
 
@@ -2235,16 +2252,9 @@ bool HasHookSet(Target target) { return SetFor(target) != nullptr; }
 
 bool GameHooksSetting() { return Config::Instance()->MLDNGameHooks.value_or_default(); }
 
-bool SnapshotSetting()
-{
-    if (!GameHooksSetting())
-        return false;
-    bool byDefault = false;   // any of the game's hook sets on by default
-    if (const Entry* e = Match())
-        for (const HookSet* s : e->sets)
-            byDefault = byDefault || (s != nullptr && (s->flags & kSnapshotBeforeTransparency) != 0);
-    return Config::Instance()->MLDNAutoDetectGuides.value_or(byDefault);
-}
+bool GuidesSetting() { return GameHooksSetting() && Config::Instance()->MLDNAutoDetectGuides.value_or_default(); }
+
+bool SnapshotSetting() { return GuidesSetting() && DetectingSet(Target::Dlssd) != nullptr; }
 
 bool InPlaceAsSet() { return !SnapshotSetting() || gLive.load(std::memory_order_relaxed); }
 
@@ -3006,10 +3016,10 @@ void BeforeDraw(ID3D12GraphicsCommandList* list, const char* kind, UINT count, U
 
 void OnEvaluateDlssd(NVSDK_NGX_Parameter& params, ID3D12GraphicsCommandList* commandList, bool use)
 {
-    const bool on = use && gLive.load(std::memory_order_acquire) && SnapshotSetting();
-    const HookSet* set = nullptr;   // the game's DLSSD hook set while the lever is on
-    if (on)
-        set = SetFor(Target::Dlssd) != nullptr ? SetFor(Target::Dlssd) : &kOtherDlssd;
+    // the game's DLSSD hook set while the lever is on
+    const HookSet* set =
+        use && gLive.load(std::memory_order_acquire) && GuidesSetting() ? DetectingSet(Target::Dlssd) : nullptr;
+    const bool on = set != nullptr;
     ID3D12Resource* colour = nullptr;
     if (params.Get(NVSDK_NGX_Parameter_Color, reinterpret_cast<void**>(&colour)) != NVSDK_NGX_Result_Success)
         colour = nullptr;
@@ -3412,6 +3422,8 @@ void OnEvaluateDlssd(NVSDK_NGX_Parameter& params, ID3D12GraphicsCommandList* com
         // the status: what this frame recorded
         if (!gLive.load(std::memory_order_relaxed))
             gStatus = SnapshotSetting() ? "Snapshot: the tracking hooks are not in place (restart the game with this on)"
+                      : GuidesSetting() ? "Snapshot: no hook set detects guides in this game (to hook it anyway: untick and "
+                                          "tick the box, save, restart)"
                                         : "Snapshot: off";
         else if (!use)
             gStatus = "Snapshot: not read by the backend serving Ray Reconstruction (the hooks pass every call through)";

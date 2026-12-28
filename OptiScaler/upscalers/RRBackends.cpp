@@ -29,7 +29,7 @@ static bool DlssAvailable(API api, std::string* reason)
     if (!IdentifyGpu::getPrimaryGpu().dlssCapable)
         why = "Needs an NVIDIA RTX GPU";
     else if (!Config::Instance()->DLSSEnabled.value_or_default())
-        why = "DLSS is disabled ([DLSS] Enabled)";
+        why = "DLSS is turned off in OptiScaler";
     else if (!State::Instance().NVNGX_DLSSD_Path.has_value())
         why = "nvngx_dlssd.dll not found";
 
