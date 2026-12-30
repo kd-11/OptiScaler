@@ -311,15 +311,17 @@ struct ListState
     D3D12_RESOURCE_STATES re9SpecState = D3D12_RESOURCE_STATE_COMMON, re9CopyState = D3D12_RESOURCE_STATE_COMMON;
     bool re9SpecKnown = false, re9CopyKnown = false;
     ID3D12Resource* re9Copy = nullptr;
-    // RE9: RR's colour's UAV window in this list -- the merge's when RR's guides are in UAV with it, or when it opened
-    // after this frame's copy of the specular was seen here; its compute calls, those re-run, those before it was known
-    // to be the merge's, a failed one (no more then); the textures that went into UAV since it opened (still there)
+    // RE9: RR's colour's UAV window in this list -- the merge's when RR's motion vectors are in UAV with it (Re9State), or
+    // when it opened after this frame's copy of the specular was seen here; its compute calls, those re-run, those before
+    // it was known to be the merge's, a failed one (no more then); the textures that went into UAV since it opened (still
+    // there); the last merge window closed here since the last evaluate: 1 re-run whole, -1 not, 0 none
     bool re9Window = false, re9MergeWindow = false, re9RunFailed = false;
     uint32_t re9Calls = 0, re9Runs = 0, re9Early = 0;
     uint32_t re9Guides = 0;   // RR's guides in UAV in this list (bits: Re9State::guides)
     ID3D12Resource* re9Drawn = nullptr;   // the last texture of RR's colour's shape to leave the render-target state here
     D3D12_RESOURCE_DESC re9DrawnDesc {};
     std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_DESC>> re9Uavs;
+    int re9Outcome = 0;
     bool re9SpecTaken = false;   // a capture point of the specular recorded here since its last UAV pass's end here
 };
 
@@ -545,6 +547,7 @@ struct RtInfo
     UINT64 width = 0;
     UINT height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    D3D12_RESOURCE_DESC desc {};   // the resource's own (RE9: Re9Shaped)
 };
 std::unordered_map<ID3D12Resource*, RtInfo> gRtInfo;   // read when its RTV was made (the trace's target list)
 
@@ -643,20 +646,23 @@ constexpr bool DumpRecording() { return false; }
 // merge wins in GPU order); the specular at its first see-through draw (testing depth without writing it) after its UAV
 // pass ended, in GPU order across lists (a gate: gRe9.go set at each UAV pass's end while no capture ran, each capture
 // point predicated on it), else as the game copies it, or without a copy as the merge reads it (predicated on no capture
-// having run). The merge's window = RR's colour's UAV window with RR's guides in UAV too (its lighting passes write none
-// of them), or opened in a list after this frame's copy of the specular was seen there; right after each of the game's
-// compute calls in it (its bindings and arguments still the game's), the textures that went into UAV in the window, the
-// specular and its copy (if any) are saved, the captures put in, the call issued again, RR's colour copied out (gRe9.out:
-// the snapshot once the window closes), and everything restored. Learned one frame ahead: RR's guides (the last
-// evaluate's); the specular (the source of the game's full copy into another texture of the colour's shape; without one
-// the last texture of that shape drawn into in the merge's list before its window). The specular's copy is found in its
-// own frame, at the copy (a new texture every frame: the game's transient pool), and the saves are a pool matched by
-// shape / format, not by texture. No re-run (learning, or something missing): the blended / depth rule's snapshot.
+// having run). The merge's window = RR's colour's UAV window with RR's motion vectors in UAV too (the lighting's passes can
+// write RR's albedos and normals with the colour, never its motion vectors; where the merge is not seen writing those: any
+// of RR's guides), or opened in a list after this frame's copy of the specular was seen there; right after each of the
+// game's compute calls in it (its bindings and arguments still the game's), the textures that went into UAV in the window,
+// the specular and its copy (if any) are saved, the captures put in, the call issued again, RR's colour copied out
+// (gRe9.out: the snapshot once the window closes), and everything restored. Learned one frame ahead: RR's guides (the last
+// evaluate's); the specular (the source of the game's full copy into another texture of the colour's shape; without one the
+// texture of that shape the see-through draws went into: Re9Learn). The specular's copy is found in its own frame, at the
+// copy (a new texture every frame: the game's transient pool), and the saves are a pool matched by shape / format, not by
+// texture. The outcome is that of the evaluate's own list (the merge's): the lists record in parallel, so the window closed
+// last may be another list's. No re-run (learning, or something missing): the blended / depth rule's snapshot.
 struct Re9Save
 {
     D3D12_RESOURCE_DESC desc {};   // the game's texture's (matched by it)
     D3D12_RESOURCE_STATES rest = kSrvState;   // ours at rest (buffers: COMMON)
     ComPtr<ID3D12Resource> save;
+    uint64_t wanted = 0;   // the evaluate it was last wanted at
 };
 struct Re9State
 {
@@ -666,11 +672,22 @@ struct Re9State
     D3D12_RESOURCE_DESC specDesc {};
     ID3D12Resource* specCopy = nullptr;   // this frame's copy of it (seen at the copy; cleared at each evaluate)
     D3D12_RESOURCE_DESC copyDesc {};      // the last copy's
-    // the specular for the next frame: the source of this frame's full copy of the colour's shape, else the one drawn into
-    // before the merge's window
+    // the specular for the next frame: the source of this frame's full copy of the colour's shape; else the texture of
+    // that shape (one mip: Re9Shaped) with the most blended / see-through draws this frame; else the one known, while the
+    // merge's list has it; else the last to leave the render-target state in that list. (Never by that order alone: a mip
+    // chain of the colour's size passes through the same list after it.)
     ID3D12Resource* pendingSpec = nullptr;
     bool pendingCopied = false;
     D3D12_RESOURCE_DESC pendingSpecDesc {}, pendingCopyDesc {};
+    struct Drawn
+    {
+        ID3D12Resource* res = nullptr;
+        D3D12_RESOURCE_DESC desc {};
+        uint32_t draws = 0;
+    };
+    std::vector<Drawn> drawn;    // this frame's blended / see-through draws, per texture of the colour's shape
+    uint32_t specDraws = 0;      // the last frame's into the specular (the status)
+    uint32_t specChanges = 0;    // times another texture was taken for it
     ID3D12PipelineState* mergePso = nullptr;   // the last compute call's before the colour's last UAV window closed (log)
     ID3D12PipelineState* closePso = nullptr;   // this frame's
     bool closeMerge = false;   // it closed the merge's window (lists record in parallel: another may record after it)
@@ -686,6 +703,11 @@ struct Re9State
     uint32_t diffCaptures = 0, specCaptures = 0, specCopyCaptures = 0;   // capture points recorded
     uint32_t windowCalls = 0, reruns = 0;   // compute calls in the merge's window; re-run
     uint32_t guideUavs = 0;   // RR's guides seen going into UAV (any list; the status: the window's key seen at all)
+    bool mvWindow = false;    // RR's motion vectors were in UAV with RR's colour
+    // across frames
+    uint32_t mvMissing = 0;   // evaluates in a row without that (from kRe9MvMissing on any guide marks the window)
+    uint32_t ran = 0, drops = 0;   // evaluates with the re-run; those without it right after one with it
+    bool ranLast = false;          // the last evaluate had it
     std::string callNote;   // the last call re-run (the status)
     std::string note;       // why no re-run
 };
@@ -694,6 +716,15 @@ const char* const kRe9Guides[] = { NVSDK_NGX_Parameter_DiffuseAlbedo, NVSDK_NGX_
                                    NVSDK_NGX_Parameter_GBuffer_Normals, NVSDK_NGX_Parameter_GBuffer_Roughness,
                                    NVSDK_NGX_Parameter_MotionVectors };
 static_assert(std::size(kRe9Guides) == std::extent_v<decltype(Re9State::guides)>);
+constexpr UINT kRe9MotionGuide = 4;      // kRe9Guides' motion vectors
+constexpr uint32_t kRe9MvMissing = 3;    // evaluates
+constexpr uint64_t kRe9SaveKeep = 120;   // evaluates an unwanted save stays (a frame's window may differ from the next's)
+
+// RR's guides (bits) that mark the merge's window: its motion vectors while the merge is seen writing them, else any.
+uint32_t Re9Key()
+{
+    return gRe9.guides[kRe9MotionGuide] != nullptr && gRe9.mvMissing < kRe9MvMissing ? 1u << kRe9MotionGuide : ~0u;
+}
 
 // an NGX texture parameter, set as a D3D12 resource or as a plain pointer; null if absent
 ID3D12Resource* NgxTexture(NVSDK_NGX_Parameter& params, const char* key)
@@ -726,6 +757,15 @@ bool CopyCompatible(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b)
            a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality;
 }
 
+// RE9: a render target that can be its specular: RR's colour's shape in full (one mip, one slice), not RR's colour.
+const D3D12_RESOURCE_DESC* Re9Shaped(ID3D12Resource* r)
+{
+    if (r == nullptr || r == gRe9.colour || gRe9.desc.Width == 0)
+        return nullptr;
+    const auto info = gRtInfo.find(r);
+    return info != gRtInfo.end() && CopyCompatible(info->second.desc, gRe9.desc) ? &info->second.desc : nullptr;
+}
+
 // A save for each desc (each save used once); out[i] null where none is left (its index in missing).
 void Re9MatchSaves(const std::vector<D3D12_RESOURCE_DESC>& descs, std::vector<Re9Save*>& out,
                    std::vector<size_t>* missing = nullptr)
@@ -742,13 +782,16 @@ void Re9MatchSaves(const std::vector<D3D12_RESOURCE_DESC>& descs, std::vector<Re
     }
 }
 
-// The pool kept to one save per wanted desc: the rest retired.
+// The pool kept to one save per desc wanted in the last kRe9SaveKeep evaluates: the rest retired.
 void Re9KeepSaves(const std::vector<D3D12_RESOURCE_DESC>& want)
 {
     std::vector<Re9Save*> got;
     Re9MatchSaves(want, got);
+    for (Re9Save* v : got)
+        if (v != nullptr)
+            v->wanted = gEvaluations;
     for (Re9Save& v : gRe9.saves)
-        if (v.save && std::find(got.begin(), got.end(), &v) == got.end())
+        if (v.save && gEvaluations - v.wanted > kRe9SaveKeep)
             gRetired.emplace_back(std::move(v.save), gEvaluations);
     std::erase_if(gRe9.saves, [](const Re9Save& v) { return !v.save; });
 }
@@ -1228,10 +1271,42 @@ std::string CallText(const ComputeCall& c)
                       : std::format("Dispatch {} x {} x {}", c.x, c.y, c.z);
 }
 
+// The specular for the next frame (Re9State::pendingSpec), at the evaluate.
+void Re9Learn()
+{
+    const Re9State::Drawn* best = nullptr;
+    for (const Re9State::Drawn& o : gRe9.drawn)
+        if (best == nullptr || o.draws > best->draws || (o.draws == best->draws && o.res == gRe9.spec))
+            best = &o;
+    const char* how = gRe9.pendingCopied ? "copied whole into a texture of the colour's shape"
+                                         : "the last of its shape drawn into before the merge, no see-through draws";
+    if (!gRe9.pendingCopied && best != nullptr)
+    {
+        gRe9.pendingSpec = best->res;
+        gRe9.pendingSpecDesc = gRe9.pendingCopyDesc = best->desc;
+        how = "the see-through draws' target, no copy of it";
+    }
+    if (gRe9.pendingSpec != nullptr)
+    {
+        if (gRe9.pendingSpec != gRe9.spec && ++gRe9.specChanges <= 100)
+            LOG_INFO("[MLDN] snapshot (RE9): the specular {} ({}){}", Ptr(gRe9.pendingSpec), how,
+                     gRe9.specChanges == 100 ? "; further changes only counted" : "");
+        gRe9.spec = gRe9.pendingSpec;
+        gRe9.specDesc = gRe9.pendingSpecDesc;
+        gRe9.copyDesc = gRe9.pendingCopyDesc;
+    }
+    gRe9.specDraws = 0;
+    for (const Re9State::Drawn& o : gRe9.drawn)
+        if (o.res == gRe9.spec)
+            gRe9.specDraws = o.draws;
+    gRe9.drawn.clear();
+}
+
 // RE9's barriers (gMutex held, the hook set's re9Merge on): the specular's UAV pass's end (the capture gate opens, a
-// capture point allowed in this list again); RR's colour's UAV windows -- the merge's has RR's guides in UAV with it, or
-// opens after this frame's copy of the specular was seen in this list (its calls re-run, AfterCompute), the others' ends
-// capture the diffuse; the specular / its copy's states, RR's guides in UAV and the window's UAV textures kept per list.
+// capture point allowed in this list again); RR's colour's UAV windows -- the merge's has RR's guides (Re9Key) in UAV with
+// it, or opens after this frame's copy of the specular was seen in this list (its calls re-run, AfterCompute), the others'
+// ends capture the diffuse; the specular / its copy's states, RR's guides in UAV and the window's UAV textures kept per
+// list.
 void Re9Barrier(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
 {
     if (gRe9.colour == nullptr || !CanRecord(list))
@@ -1289,6 +1364,7 @@ void Re9Barrier(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURC
             if (s.re9Calls > 0)
             {
                 gRe9.rerun = s.re9Runs == s.re9Calls;
+                s.re9Outcome = gRe9.rerun ? 1 : -1;
                 TraceLine(list, gRe9.rerun ? std::format("RE9: the merge's window closes: its {} compute call{} re-run on "
                                                          "the captures",
                                                          s.re9Runs, s.re9Runs == 1 ? "" : "s")
@@ -1333,7 +1409,7 @@ void Re9Barrier(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURC
             s.re9CopyState = after, s.re9CopyKnown = true, s.re9Copy = gRe9.specCopy;
         if (r != nullptr && r != gRe9.colour && r != s.re9Drawn && (before & D3D12_RESOURCE_STATE_RENDER_TARGET) &&
             !(after & D3D12_RESOURCE_STATE_RENDER_TARGET))
-            if (const D3D12_RESOURCE_DESC rd = r->GetDesc(); SameTexture(rd, gRe9.desc))   // being transitioned now: alive
+            if (const D3D12_RESOURCE_DESC rd = r->GetDesc(); CopyCompatible(rd, gRe9.desc))   // being transitioned now: alive
                 s.re9Drawn = r, s.re9DrawnDesc = rd;
         for (UINT g = 0; g < std::size(gRe9.guides); ++g)
             if (r != nullptr && r == gRe9.guides[g])
@@ -1356,18 +1432,22 @@ void Re9Barrier(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURC
                 s.re9Uavs.erase(f);
         }
     }
-    // RR's guides in UAV with its colour: the merge's window (known before its first compute call, or its earlier calls
-    // would be missing from the re-run)
-    if (s.re9Window && !s.re9MergeWindow && s.re9Guides != 0 && s.re9Early == 0)
+    // RR's guides in UAV with its colour (Re9Key): the merge's window (known before its first compute call, or its earlier
+    // calls would be missing from the re-run)
+    const bool motion = (s.re9Guides >> kRe9MotionGuide & 1u) != 0;
+    gRe9.mvWindow = gRe9.mvWindow || (s.re9Window && motion);
+    if (s.re9Window && !s.re9MergeWindow && (s.re9Guides & Re9Key()) != 0 && s.re9Early == 0)
     {
         s.re9MergeWindow = true;
-        TraceLine(list, std::format("RE9: RR's colour and {} of its guides in UAV: the merge's window (each compute call in "
-                                    "it re-run on the captures){}",
-                                    std::popcount(s.re9Guides),
+        TraceLine(list, std::format("RE9: RR's colour and {} of its guides ({}) in UAV: the merge's window (each compute "
+                                    "call in it re-run on the captures){}",
+                                    std::popcount(s.re9Guides), motion ? "its motion vectors too" : "not its motion vectors",
                                     gRe9.specCopy != nullptr ? "" : "; no copy of the specular this frame"));
     }
-    // no copy this frame: the specular = the texture drawn into last before the merge (learned for the next frame)
-    if (s.re9MergeWindow && s.re9Calls == 0 && gRe9.pendingSpec == nullptr && s.re9Drawn != nullptr)
+    // no copy this frame and the specular known not in this list: the last texture of its shape to leave the render-target
+    // state here (for the next frame, where no texture had see-through draws: Re9Learn)
+    if (s.re9MergeWindow && s.re9Calls == 0 && gRe9.pendingSpec == nullptr && s.re9Drawn != nullptr &&
+        (gRe9.spec == nullptr || !s.re9SpecKnown))
     {
         gRe9.pendingSpec = s.re9Drawn;
         gRe9.pendingSpecDesc = gRe9.pendingCopyDesc = s.re9DrawnDesc;
@@ -2458,7 +2538,7 @@ void OnCreateRtv(ID3D12Device* device, ID3D12Resource* resource, const D3D12_REN
     if (resource != nullptr)
     {
         const D3D12_RESOURCE_DESC d = resource->GetDesc();
-        info = { d.Width, d.Height, desc != nullptr && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : d.Format };
+        info = { d.Width, d.Height, desc != nullptr && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : d.Format, d };
     }
     std::scoped_lock lk(gMutex);
     if (resource != nullptr)
@@ -2607,6 +2687,7 @@ void OnObjectRelease(void* object)
     for (ID3D12Resource** p : { &gRe9.colour, &gRe9.spec, &gRe9.specCopy, &gRe9.pendingSpec })
         if (*p == object)
             *p = nullptr;
+    std::erase_if(gRe9.drawn, [object](const auto& o) { return o.res == object; });
     for (ID3D12Resource*& g : gRe9.guides)
         if (g == object)
             g = nullptr;
@@ -2962,10 +3043,12 @@ void BeforeDraw(ID3D12GraphicsCommandList* list, const char* kind, UINT count, U
     if (it == gLists.end())
         return;
     ListState& s = it->second;
-    const bool re9Spec = gSet != nullptr && gSet->re9Merge && gRe9.spec != nullptr;   // RE9's specular watched too
+    const bool re9 = gSet != nullptr && gSet->re9Merge;
+    const bool re9Spec = re9 && gRe9.spec != nullptr;   // RE9's specular, and what could be it, watched too
     bool watched = false;
     for (UINT slot = 0; slot < s.rtCount; ++slot)
-        watched = watched || SlotOf(s.rts[slot]) >= 0 || (re9Spec && s.rts[slot] == gRe9.spec);
+        watched = watched || SlotOf(s.rts[slot]) >= 0 || (re9Spec && s.rts[slot] == gRe9.spec) ||
+                  (re9 && Re9Shaped(s.rts[slot]) != nullptr);
     if (DrawFilter* f = FindFilter(list, true); f != nullptr)
         f->state.store(gen << 1 | (watched ? 1u : 0u), std::memory_order_release);
     ++s.draws;
@@ -2981,6 +3064,22 @@ void BeforeDraw(ID3D12GraphicsCommandList* list, const char* kind, UINT count, U
         ++gFrame.drawsUnderCompute;   // a draw cannot run under a compute PSO: the registry is wrong, so unknown
         known = false;
     }
+    // RE9: blended / see-through draws into textures of RR's colour's shape counted: the one with the most is the specular
+    if (re9 && known)
+        for (UINT slot = 0; slot < s.rtCount; ++slot)
+        {
+            if (((pso->second.write >> slot) & 1u) == 0 ||
+                (((pso->second.blend >> slot) & 1u) == 0 && !Re9SpecSeeThrough(pso->second)))
+                continue;
+            if (const D3D12_RESOURCE_DESC* rd = Re9Shaped(s.rts[slot]))
+            {
+                auto t = std::find_if(gRe9.drawn.begin(), gRe9.drawn.end(),
+                                      [&](const auto& o) { return o.res == s.rts[slot]; });
+                if (t == gRe9.drawn.end())
+                    t = gRe9.drawn.insert(t, { s.rts[slot], *rd, 0 });
+                ++t->draws;
+            }
+        }
     // RE9: a see-through draw into its specular -- a capture point (Re9SpecCapture: taken where its lighting is done and
     // no capture ran before, in GPU order), one per list until the specular's next UAV pass ends in it
     if (re9Spec && known && !s.re9SpecTaken && gRe9.specPre && gRe9.go)
@@ -3361,15 +3460,26 @@ void OnEvaluateDlssd(NVSDK_NGX_Parameter& params, ID3D12GraphicsCommandList* com
         std::string re9Status;
         if (re9 && k >= 0)
         {
-            re9Ran = gRe9.rerun && gRe9.out && !newSlot;
+            // the evaluate's list is the merge's: its own outcome (the lists record in parallel: the last one closed in any
+            // list may be another's), else the last one's
+            const auto own = gLists.find(list);
+            const int outcome = own != gLists.end() && own->second.re9Outcome != 0 ? own->second.re9Outcome
+                                : gRe9.rerun                                       ? 1
+                                                                                   : -1;
+            if (own != gLists.end())
+                own->second.re9Outcome = 0;
+            re9Ran = outcome > 0 && gRe9.out && !newSlot;
+            gRe9.mvMissing = gRe9.mvWindow ? 0 : std::min(gRe9.mvMissing + 1, kRe9MvMissing);
             const size_t guidesKnown = std::count_if(std::begin(gRe9.guides), std::end(gRe9.guides),
                                                      [](const ID3D12Resource* g) { return g != nullptr; });
             const std::string points = std::format("diffuse captured {}x; the specular's capture points {} see-through "
-                                                   "draw{} + {} at the game's copy / the merge; the specular {}; RR's "
-                                                   "guides {} of {} known, into UAV {}x",
+                                                   "draw{} + {} at the game's copy / the merge; the specular {} ({} "
+                                                   "see-through draws the frame before, taken {}x); RR's guides {} of {} "
+                                                   "known, into UAV {}x",
                                                    gRe9.diffCaptures, gRe9.specCaptures,
                                                    gRe9.specCaptures == 1 ? "" : "s", gRe9.specCopyCaptures,
                                                    gRe9.spec != nullptr ? Ptr(gRe9.spec) : std::string("not known"),
+                                                   gRe9.specDraws, gRe9.specChanges,
                                                    guidesKnown, std::size(gRe9.guides), gRe9.guideUavs);
             re9Status = re9Ran ? std::format(". RE9 merge: re-run on the captures this frame ({} of {} compute call{} in "
                                              "its window, each after the game's; it reads the specular{}; last {}; {})",
@@ -3383,6 +3493,15 @@ void OnEvaluateDlssd(NVSDK_NGX_Parameter& params, ID3D12GraphicsCommandList* com
                                                                                    "specular's copy in that list)")
                                                                      : std::string("its window did not close"),
                                              gRe9.windowCalls, points);
+            // the re-run lost after a frame with it: a flash when only for a frame (the see-through layer goes through the
+            // denoiser, whose history lacks it), else a menu / a load
+            if (!re9Ran && gRe9.ranLast && ++gRe9.drops <= 100)
+                LOG_INFO("[MLDN] snapshot (RE9): the re-run lost at evaluate {} (drop {}, after {} evaluates with it){}{}",
+                         gEvaluations, gRe9.drops, gRe9.ran, re9Status,
+                         gRe9.drops == 100 ? "; further ones only counted" : "");
+            gRe9.ran += re9Ran ? 1 : 0;
+            gRe9.ranLast = re9Ran;
+            re9Status += std::format(". So far {} evaluates with the re-run, lost {}x", gRe9.ran, gRe9.drops);
             if (re9Fresh[0] && re9Fresh[1] && re9Fresh[2])
             {
                 for (ComPtr<ID3D12Resource>* t : { std::addressof(gRe9.diffPre), std::addressof(gRe9.specPre), std::addressof(gRe9.out) })
@@ -3410,19 +3529,11 @@ void OnEvaluateDlssd(NVSDK_NGX_Parameter& params, ID3D12GraphicsCommandList* com
                 for (UINT g = 0; g < std::size(gRe9.guides); ++g)
                     names += std::format("{}{} {}", g ? ", " : "", kRe9Guides[g],
                                          gRe9.guides[g] != nullptr ? Ptr(gRe9.guides[g]) : std::string("none"));
-                LOG_INFO("[MLDN] snapshot (RE9): RR's guides now {} (one in UAV with RR's colour = the merge's window){}",
+                LOG_INFO("[MLDN] snapshot (RE9): RR's guides now {} (the motion vectors in UAV with RR's colour = the merge's "
+                         "window){}",
                          names, ++guideLogs == 16 ? "; further changes not logged" : "");
             }
-            if (gRe9.pendingSpec != nullptr)
-            {
-                if (gRe9.pendingSpec != gRe9.spec)
-                    LOG_INFO("[MLDN] snapshot (RE9): the specular {} ({})", Ptr(gRe9.pendingSpec),
-                             gRe9.pendingCopied ? "copied whole into a texture of the colour's shape"
-                                                : "drawn into last before the merge, no copy of it");
-                gRe9.spec = gRe9.pendingSpec;
-                gRe9.specDesc = gRe9.pendingSpecDesc;
-                gRe9.copyDesc = gRe9.pendingCopyDesc;
-            }
+            Re9Learn();
             if (gRe9.closePso != nullptr)
             {
                 if (gRe9.closePso != gRe9.mergePso)
@@ -3431,11 +3542,13 @@ void OnEvaluateDlssd(NVSDK_NGX_Parameter& params, ID3D12GraphicsCommandList* com
                 gRe9.mergePso = gRe9.closePso;
                 gRe9.outputs = gRe9.closeOutputs;
             }
-            // the saves: one per shape / format the merge's outputs, the specular and its copy need (others go)
+            // the saves: one per shape / format the merge's outputs, the specular and its copy need (others
+            // go after a while)
             for (Re9Save& v : re9Saves)
                 gRe9.saves.push_back(std::move(v));
             Re9KeepSaves(re9WantDescs);
             gRe9.rerun = false;
+            gRe9.mvWindow = false;
             gRe9.closeMerge = false;
             gRe9.pendingCopied = false;
             gRe9.closePso = nullptr;
@@ -3896,7 +4009,7 @@ void OnCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource
         src != gRe9.colour && dst != gRe9.colour && gRe9.desc.Width != 0)
     {
         const D3D12_RESOURCE_DESC sd = src->GetDesc(), dd = dst->GetDesc();   // being copied now: alive
-        if (SameTexture(sd, gRe9.desc) && SameTexture(dd, gRe9.desc))
+        if (CopyCompatible(sd, gRe9.desc) && CopyCompatible(dd, gRe9.desc))
         {
             gRe9.pendingCopied = true;
             if (gRe9.pendingSpec != src)
