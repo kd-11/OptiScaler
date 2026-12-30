@@ -1,5 +1,5 @@
 #pragma once
-// NGX parameter names the capture reads that this tree's NGX headers don't define (most are DLSSD's,
+// NGX parameter names MLDN reads (the capture, the feature's inputs) that this tree's NGX headers don't define (most are DLSSD's,
 // nvsdk_ngx_defs_dlssd.h of the DLSS SDK). Guarded, so a later SDK header with the same names wins.
 
 #ifndef NVSDK_NGX_Parameter_DLSSD_Alpha
@@ -61,6 +61,14 @@
 #endif
 #ifndef NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide
 #define NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide "DLSSD.ScreenSpaceSubsurfaceScatteringGuide"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_X
+#define NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_X                                     \
+    "DLSSD.ScreenSpaceSubsurfaceScatteringGuide.Subrect.Base.X"
+#endif
+#ifndef NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_Y
+#define NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_Y                                     \
+    "DLSSD.ScreenSpaceSubsurfaceScatteringGuide.Subrect.Base.Y"
 #endif
 #ifndef NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance
 #define NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance "DLSSD.SpecularHitDistance"

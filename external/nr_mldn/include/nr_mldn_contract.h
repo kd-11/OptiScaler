@@ -161,6 +161,7 @@ typedef enum MlDnInputId
     MLDN_INPUT_REFLECTION_HINT = 29,
     MLDN_INPUT_RESPONSIVITY_MASK = 30,
     MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY = 31,  // (since 0.1.0)
+    MLDN_INPUT_SSS_GUIDE = 32,  // (since 0.1.0)
     MLDN_INPUT_ID_MAX_ENUM = 0x7FFFFFFF
 } MlDnInputId;
 
@@ -824,5 +825,7 @@ MLDN_API MlDnResult MLDN_CALL mldnGetProfileStages(MlDnContext context, uint32_t
 #define MLDN_SETTING_V7_DISPLAY_STILL_FRAMES "v7.display.still_frames"
 #define MLDN_SETTING_V7_SHADING_NORMAL_DETAIL "v7.shading.normal_detail"
 #define MLDN_SETTING_V7_DETAIL_BLEND "v7.detail.blend"
+#define MLDN_SETTING_V7_SKIN_STEADY "v7.skin.steady"
 #define MLDN_SETTING_V10_SHADING_NORMAL_DETAIL "v10.shading.normal_detail"
 #define MLDN_SETTING_V10_PERF_TRIM_POOLING "v10.perf.trim_pooling"
+#define MLDN_SETTING_V10_SKIN_STEADY "v10.skin.steady"

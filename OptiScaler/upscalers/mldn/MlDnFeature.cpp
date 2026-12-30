@@ -6,6 +6,7 @@
 #include <misc/IdentifyGpu.h>
 #include <mldn/MlDnSettings.h>
 #include <mldn/MlDnGameHooks.h>
+#include <mldn/MlDnNgxKeys.h>
 
 #include <algorithm>
 #include <cstring>
@@ -107,6 +108,11 @@ static const MlDnFeature::InputKey inputKeys[] = {
     // transparency guide: the same texture as the colour, the same subrect
     { MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY, MlDnHooks::kSnapshotKey, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
       NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y },
+    // The subsurface-scattering guide: where it marks skin, MLDN steadies the skin's colour (the model's "Steady skin
+    // colour" setting)
+    { MLDN_INPUT_SSS_GUIDE, NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide,
+      NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_X,
+      NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_Y },
 };
 
 std::span<const MlDnFeature::InputKey> MlDnFeature::InputKeys() { return inputKeys; }
@@ -258,6 +264,8 @@ const char* MlDnFeature::InputName(uint32_t input)
         return "transparency layer";
     case MLDN_INPUT_COLOR_BEFORE_TRANSPARENCY:
         return "colour before transparency";
+    case MLDN_INPUT_SSS_GUIDE:
+        return "subsurface scattering guide";
     case MLDN_INPUT_TRANSPARENCY_HINT:
         return "transparency hint";
     case MLDN_INPUT_TRANSPARENCY_COMPOSITION_MASK:
