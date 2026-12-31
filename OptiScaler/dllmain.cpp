@@ -1446,6 +1446,9 @@ static void printQuirks(flag_set<GameQuirk>& quirks)
     if (quirks & GameQuirk::ExtendedSearch)
         stringQuirks.push_back("Extended DLL search");
 
+    if (quirks & GameQuirk::CalmThinEdges)
+        stringQuirks.push_back("MLDN: calmer thin edges by default");
+
     if (quirks & GameQuirk::ParticleLayerOverlay)
         stringQuirks.push_back("MLDN: the particle layer is an overlay");
 

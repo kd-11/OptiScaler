@@ -36,6 +36,7 @@ enum class GameQuirk : uint64_t
     // DLSSD.ColorBeforeParticles holds the premultiplied particle / fog layer itself, not the colour before it, and the
     // colour lacks that layer (Cyberpunk 2077): MLDN blends it over the result
     ParticleLayerOverlay,
+    CalmThinEdges, // MLDN: "Calmer thin edges" on by default (Cyberpunk 2077: wire fences)
     // Don't forget to add the new entry to printQuirks
     _
 };

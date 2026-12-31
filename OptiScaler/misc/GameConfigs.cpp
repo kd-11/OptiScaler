@@ -337,7 +337,7 @@ const std::vector<GameConfig> gameConfigs = {
         .exes = { "cyberpunk2077.exe" },
         .defaults = { WithUpscalerFGInput(FGDisableHUDFix = true), DxgiSpoofing = false,
                       ReprojectionDepthCutoff = 0.02f },
-        .quirks = { CyberpunkHudlessState, FSRFGHudlessMismatchFixup, ParticleLayerOverlay },
+        .quirks = { CyberpunkHudlessState, FSRFGHudlessMismatchFixup, ParticleLayerOverlay, CalmThinEdges },
     },
 
     // Forza Horizon 5

@@ -455,6 +455,11 @@ void MlDnFeature::ReadTunables()
         setting.minValue = info.minValue;
         setting.maxValue = info.maxValue;
         setting.defaultValue = info.defaultValue;
+
+        // A per-game default: the menu and "Reset to defaults" go by it too, a saved value still wins
+        if (setting.key == "v10.edges.calm" && State::Instance().gameQuirks[GameQuirk::CalmThinEdges])
+            setting.defaultValue = 1.0;
+
         setting.value = info.value;
 
         for (uint32_t e = 0; e < info.enumCount && info.enumNames != nullptr && info.enumValues != nullptr; e++)
