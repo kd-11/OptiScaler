@@ -25,6 +25,8 @@ You may link to official Software downloads and release pages, but may not host 
 
 Exception for header files: you may copy and redistribute the header files (.h) of the SDK's "include" folder, as published in official releases, without permission, provided they are unmodified and include this license file. This includes keeping copies in your own source code repositories, public or private, and distributing applications compiled with them. This exception takes precedence over the restrictions in sections 2 and 4. It covers no other part of the Software, in particular not the DLLs or the models they contain.
 
+Exception for sample code: you may copy, modify, and use the sample code of the SDK (the source files of the "samples" folder and the code examples in the integration guide) in your own applications, and distribute it as part of them, in source or binary form, without permission. This includes keeping it in your own source code repositories, public or private. This exception takes precedence over the restrictions in sections 2, 3 and 4. It covers no other part of the Software, in particular not the DLLs or the models they contain.
+
 3. Modification and reverse engineering
 
 You may not modify, patch, adapt, decompile, disassemble, or otherwise reverse engineer the Software, or create derivative works from it, except to the extent expressly permitted by applicable law.
