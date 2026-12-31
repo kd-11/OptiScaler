@@ -1,10 +1,10 @@
 // Generated from the MLDN SDK contract -- do not edit.
-// MLDN SDK contract 0.1.0-dev (nr_mldn.dll 0.1.0).
+// MLDN SDK contract 0.1.0 (nr_mldn.dll 0.0.1).
 #pragma once
 
 #define MLDN_CONTRACT_VERSION MLDN_MAKE_VERSION(0, 1, 0)
-#define MLDN_CONTRACT_VERSION_STRING "0.1.0-dev"
-#define MLDN_SDK_RELEASE_STRING "0.1.0"
+#define MLDN_CONTRACT_VERSION_STRING "0.1.0"
+#define MLDN_SDK_RELEASE_STRING "0.0.1"
 #define MLDN_DLL_NAME "nr_mldn.dll"
 
 // Longest string the SDK returns, terminator included.
@@ -829,3 +829,4 @@ MLDN_API MlDnResult MLDN_CALL mldnGetProfileStages(MlDnContext context, uint32_t
 #define MLDN_SETTING_V10_SHADING_NORMAL_DETAIL "v10.shading.normal_detail"
 #define MLDN_SETTING_V10_PERF_TRIM_POOLING "v10.perf.trim_pooling"
 #define MLDN_SETTING_V10_SKIN_STEADY "v10.skin.steady"
+#define MLDN_SETTING_V10_EDGES_CALM "v10.edges.calm"

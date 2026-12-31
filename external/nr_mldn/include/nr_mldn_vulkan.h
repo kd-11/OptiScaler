@@ -1,5 +1,5 @@
 // Generated from the MLDN SDK contract -- do not edit.
-// MLDN SDK: the Vulkan backend structs (contract 0.1.0-dev).
+// MLDN SDK: the Vulkan backend structs (contract 0.1.0).
 #pragma once
 
 #ifndef MLDN_NO_VULKAN_INCLUDE
